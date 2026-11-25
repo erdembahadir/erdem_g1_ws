@@ -1,6 +1,10 @@
 # Sourced INSIDE the container (docker/exec.sh uses it as bash --rcfile). Observer environment for the real G1: Jazzy + /ws/install, CycloneDDS.
+# ROS setup files use unset variables (AMENT_TRACE_SETUP_FILES, ...): switch `set -u` off while sourcing them, restore it if it was on
+_g1_nounset=0; case $- in *u*) _g1_nounset=1; set +u ;; esac
 source /opt/ros/jazzy/setup.bash
 [ -f /ws/install/setup.bash ] && source /ws/install/setup.bash
+[ "$_g1_nounset" = 1 ] && set -u
+unset _g1_nounset
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export ROS_DOMAIN_ID=0
 export CYCLONEDDS_URI=file:///ws/config/cyclonedds_orin.xml
