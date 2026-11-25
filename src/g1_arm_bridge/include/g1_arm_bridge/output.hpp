@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "g1_arm_bridge/joint_map.hpp"
 #include "g1_arm_bridge/motor_crc_hg.h"

@@ -22,6 +22,7 @@ export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export ROS_DOMAIN_ID=0
 export CYCLONEDDS_URI="file://$XML"
 export G1_WS="$WS"
+export G1_MODE="$MODE"
 [ -f "$WS/install/setup.bash" ] && source "$WS/install/setup.bash"
 if [ "$PY" = 1 ]; then
   export CYCLONEDDS_HOME="$WS/deps/cyclonedds/install"

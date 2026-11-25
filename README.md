@@ -17,14 +17,23 @@ Tracked in git: `src/g1_description`, `src/g1_moveit_config`, `src/g1_arm_bridge
    3. *Python venv*: `python3 -m venv .venv_sdk2 && CYCLONEDDS_HOME=$HOME/erdem_g1_ws/deps/cyclonedds/install .venv_sdk2/bin/pip install -e deps/unitree_sdk2_python` (if the cyclonedds wheel was cached from another build: `pip install --force-reinstall --no-cache-dir --no-deps cyclonedds==0.10.2`)
    4. *ROS 2 packages*: `scripts/g1_shell.sh sim`, then inside it `cd ~/erdem_g1_ws && colcon build --symlink-install --packages-up-to unitree_hg unitree_go unitree_api && colcon build --symlink-install`
    5. *unitree_mujoco simulator*: `cd deps/unitree_mujoco/simulate && mkdir build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make unitree_mujoco -j$(nproc)` (the upstream `jstest` target does not compile; build only `unitree_mujoco`)
-6. **Run**: `scripts/run_sim.sh` (terminal 1), then open `scripts/g1_shell.sh sim` and run `ros2 launch g1_moveit_config sim.launch.py` inside it (terminal 2). Details below.
+6. **Run**: `scripts/run_sim.sh` (terminal 1), then `scripts/run_bridge_stack.sh` (terminal 2; = `ros2 launch g1_moveit_config sim.launch.py` inside `g1_shell.sh sim`, with PID file and guard); stop with `scripts/g1_stop_all.sh`. Details below.
+
+## Agent rules (process management, single /lowcmd publisher)
+**Never run two command publishers.** `/lowcmd` (and `/dex3/*/cmd`, `/arm_sdk`) must have exactly one publisher: on the real robot a second one is dangerous.
+- Start and stop **only** through the scripts: `scripts/run_sim.sh`, `scripts/run_bridge_stack.sh` (MoveIt + bridge against the simulator), `scripts/g1_stop_all.sh`, `scripts/g1_status.sh`. **Never use `pkill`, `killall` or `pgrep -f`/pattern matching on command lines** (it kills your own shell, because the pattern is in your own command line, and it hits other people's processes).
+- `run_sim.sh` / `run_bridge_stack.sh` write PID files to `.run/` (pid, process group, start time, exe, command; gitignored) and refuse to start a second instance of the same component. `g1_stop_all.sh` only touches processes whose PID file matches `/proc/<pid>` exactly (alive, mine, same start time, same cmdline and exe): SIGINT to the process group, 5 s, SIGTERM, 3 s, SIGKILL as last resort. `--dry-run` shows what it would do. Orphans (my `unitree_mujoco` / `g1_arm_bridge` / `move_group` without a PID file) are only reported; `--include-orphans` stops them (pid only, exact exe path match; this can also hit a `move_group` of another workspace).
+- `g1_status.sh` lists the components, orphan candidates and, inside a g1 shell, the publisher count and node names on `/lowcmd`, `/arm_sdk`, `/dex3/{left,right}/cmd`. Check it before starting anything that publishes.
+- Keep test commands free of the names of processes you are about to stop; run helpers from script files, not from long inline commands.
+- **In-node guard** (`g1_arm_bridge`, parameter `single_publisher_guard`, default true): the bridge creates its `/lowcmd` and `/dex3/*/cmd` publishers only after waiting 1 s for discovery and finding no other publisher on them; otherwise it logs FATAL naming the other publisher(s) and exits with code 2 without ever publishing (so a refused second instance does not disturb the running one). While running it checks every 0.5 s: if another publisher appears it stops publishing at once, logs FATAL and shuts down. Ownership is decided by count (one endpoint with its own node name per topic), because `rmw_cyclonedds` GIDs do not match rclcpp's. Both bridges would stop if two are started in the same instant. Test: `scripts/tools/g1_guard_test.py` (inside a g1 shell with simulator + one bridge running): a second bridge refuses (exit 2, 1.8 s, first one undisturbed at 501 Hz); a dummy publisher (endpoint only, never sends) makes the running bridge stop within 0.3 s of the last message and remove its publishers after 0.5 s; a bridge started while a foreign publisher exists refuses. All pass.
 
 ## Layout
 - `src/`      ROS 2 packages; `src/third_party/unitree_ros2` (cloned). `deps/COLCON_IGNORE` keeps colcon out of deps/
 - `deps/`     third-party sources (git clones, NOT tracked; see deps.repos and Fresh setup)
 - `patches/`  local patches (unitree_mujoco) and build-flag notes
 - `config/`   `cyclonedds_lo.xml` (sim, iface `lo`), `cyclonedds_real.xml` (iface `enp12s0`)
-- `scripts/`  `g1_shell.sh` (clean launcher), `sdk2_run.sh` (run unitree_sdk2 C++ binaries with their bundled DDS libs)
+- `scripts/`  `g1_shell.sh` (clean launcher), `sdk2_run.sh` (run unitree_sdk2 C++ binaries with their bundled DDS libs), `run_sim.sh`, `run_bridge_stack.sh`, `g1_stop_all.sh`, `g1_status.sh`, `lib/procmgr.sh` (PID-file process management)
+- `.run/`     PID files (gitignored)
 - `.venv_sdk2/` Python 3.12 venv (with pip)
 
 ## Installed components
