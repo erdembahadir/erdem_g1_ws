@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="g1_29dof">
+  <xacro:arg name="initial_positions_file" default="$(find g1_moveit_config)/config/initial_positions.yaml"/>
+  <!-- Unitree G1 29-DoF + Dex3 URDF (package:// mesh paths + 3 added collision primitives), see g1_description/NOTICE.md -->
+  <xacro:include filename="$(find g1_description)/urdf/g1_29dof_with_hand.urdf"/>
+  <xacro:include filename="$(find g1_moveit_config)/config/g1.ros2_control.xacro"/>
+  <xacro:g1_ros2_control initial_positions_file="$(arg initial_positions_file)"/>
+</robot>

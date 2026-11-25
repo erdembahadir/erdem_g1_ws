@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Simulation: DDS on loopback only. Used by scripts/g1_shell.sh sim.
+     Multicast is left at "default": `lo` is not multicast-capable, so discovery is unicast. This matches what the Unitree SDKs
+     (C++ and Python, which pass their own interface config) do; forcing multicast here hides SDK participants from ROS 2. -->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface name="lo" priority="default" multicast="default"/>
+      </Interfaces>
+    </General>
+  </Domain>
+</CycloneDDS>

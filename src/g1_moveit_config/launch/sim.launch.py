@@ -1,0 +1,77 @@
+"""MoveIt + RViz driving the G1 in the MuJoCo simulator through g1_arm_bridge (no mock hardware).
+
+Start the simulator first (scripts/run_sim.sh, elastic band attached), then in a g1_shell.sh sim shell:
+    ros2 launch g1_moveit_config sim.launch.py
+Joint states come from the bridge (/lowstate + Dex3 hand source). Wall time (no use_sim_time).
+Never run another /lowcmd publisher at the same time as the bridge.
+"""
+from launch import LaunchDescription
+from ament_index_python.packages import get_package_share_directory
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from moveit_configs_utils import MoveItConfigsBuilder
+from moveit_configs_utils.launch_utils import DeclareBooleanLaunchArg
+
+
+def generate_launch_description():
+    moveit_config = (
+        MoveItConfigsBuilder("g1", package_name="g1_moveit_config")
+        .planning_pipelines(pipelines=["ompl"])
+        .to_moveit_configs()
+    )
+    pkg = moveit_config.package_path
+    ld = LaunchDescription()
+    ld.add_action(DeclareBooleanLaunchArg("use_rviz", default_value=True))
+    ld.add_action(DeclareLaunchArgument("sim_hands", default_value="dex3",
+                                        description="dex3: simulator runs scene_29dof_dex3 (Dex3 over rt/dex3/*): hand_state_source topic, gravity model = Dex3 URDF. "
+                                                    "rubber: original scene_29dof (no hand simulation): command_echo, no-hand gravity model"))
+    ld.add_action(DeclareLaunchArgument("hand_state_source", default_value="auto",
+                                        description="auto (follows sim_hands), command_echo (hand state = commanded q) or topic (/lf/dex3/*/state)"))
+    for f in ("static_virtual_joint_tfs", "rsp", "move_group"):
+        ld.add_action(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(pkg / "launch" / f"{f}.launch.py"))))
+    ld.add_action(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(pkg / "launch" / "moveit_rviz.launch.py")),
+                                           condition=IfCondition(LaunchConfiguration("use_rviz"))))
+    ld.add_action(DeclareLaunchArgument("arm_kp", default_value="50.0", description="kp of body motors 15-28 (arms); example value 50"))
+    ld.add_action(DeclareLaunchArgument("arm_kd", default_value="1.0", description="kd of body motors 15-28 (arms); example value 1.0"))
+
+    ld.add_action(DeclareLaunchArgument("gravity_comp", default_value="true", description="model-based gravity feed-forward tau on waist + arms"))
+    ld.add_action(DeclareLaunchArgument("gravity_comp_scale", default_value="1.0", description="0.0-1.0 scale of the feed-forward torque"))
+    ld.add_action(DeclareLaunchArgument("gravity_comp_waist", default_value="true", description="include waist joints 12-14 in the gravity compensation"))
+
+    ld.add_action(DeclareLaunchArgument("gravity_model", default_value="auto",
+                                        description="URDF (g1_description/urdf/<name>.urdf) for the gravity model: auto (follows sim_hands), g1_29dof = G1 without hands (rubber scene); "
+                                                    "g1_29dof_with_hand or robot_description = the model with Dex3 hands (real robot)"))
+    ld.add_action(DeclareLaunchArgument("goal_tolerance", default_value="0.03", description="default goal tolerance of the bridge [rad]"))
+
+    def bridge(context):
+        hands = LaunchConfiguration("sim_hands").perform(context)
+        if hands not in ("dex3", "rubber"):
+            raise RuntimeError("sim_hands must be dex3 or rubber")
+        gm = LaunchConfiguration("gravity_model").perform(context)
+        if gm == "auto":
+            gm = "robot_description" if hands == "dex3" else "g1_29dof"
+        hss = LaunchConfiguration("hand_state_source").perform(context)
+        if hss == "auto":
+            hss = "topic" if hands == "dex3" else "command_echo"
+        gm_xml = ""
+        if gm != "robot_description":
+            with open(get_package_share_directory("g1_description") + f"/urdf/{gm}.urdf") as f:
+                gm_xml = f.read()
+        # gains: motors 0-12 kp 100, 13-14 kp 50 (waist roll/pitch), 15-28 arms (arm_kp), kd 1.0 (unitree_ros2 g1_low_level_example)
+        kp = [100.0] * 13 + [50.0] * 2 + [float(LaunchConfiguration("arm_kp").perform(context))] * 14
+        kd = [1.0] * 15 + [float(LaunchConfiguration("arm_kd").perform(context))] * 14
+        return [Node(package="g1_arm_bridge", executable="g1_arm_bridge", output="screen",
+                     parameters=[moveit_config.robot_description,
+                                 {"hand_state_source": hss, "output_mode": "lowcmd",
+                                  "body_kp": kp, "body_kd": kd,
+                                  "gravity_comp": LaunchConfiguration("gravity_comp").perform(context).lower() == "true",
+                                  "gravity_comp_scale": float(LaunchConfiguration("gravity_comp_scale").perform(context)),
+                                  "gravity_comp_waist": LaunchConfiguration("gravity_comp_waist").perform(context).lower() == "true",
+                                  "default_goal_tolerance": float(LaunchConfiguration("goal_tolerance").perform(context)),
+                                  "gravity_model_description": gm_xml}])]
+
+    ld.add_action(OpaqueFunction(function=bridge))
+    return ld

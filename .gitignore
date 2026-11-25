@@ -1,0 +1,20 @@
+# colcon
+build/
+install/
+log/
+# python
+.venv_sdk2/
+__pycache__/
+*.pyc
+# third-party sources and downloads (see deps.repos and README "Fresh setup")
+deps/
+src/third_party/
+# scratch
+logs/
+results/
+core
+core.*
+*.core
+*.crash
+*.log
+*.xwd

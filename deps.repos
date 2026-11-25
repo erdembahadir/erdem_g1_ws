@@ -1,0 +1,32 @@
+# vcstool file: from ~/erdem_g1_ws run
+#   vcs import < deps.repos
+# (creates deps/* and src/third_party/unitree_ros2 at the exact commits used)
+#
+# Not a git repo, downloaded separately (see README "Fresh setup"):
+#   MuJoCo 3.3.6  https://github.com/google-deepmind/mujoco/releases/download/3.3.6/mujoco-3.3.6-linux-x86_64.tar.gz
+#   sha256        049204172901afad251070385a6badf46d795ebe47403d093f8469557eeeab5a
+repositories:
+  deps/unitree_sdk2:
+    type: git
+    url: https://github.com/unitreerobotics/unitree_sdk2
+    version: b7fec6020eb93d4c059a6edf19905e12a75a8d3d     # 2.0.2-80; install prefix /opt/unitree_robotics
+  deps/cyclonedds:
+    type: git
+    url: https://github.com/eclipse-cyclonedds/cyclonedds
+    version: 0.10.2                                        # 9995905bce6c4cf9f740d6438bbf7fcfd1c83dfd; build with -D_FORTIFY_SOURCE=0
+  deps/unitree_sdk2_python:
+    type: git
+    url: https://github.com/unitreerobotics/unitree_sdk2_python
+    version: 814556d15970dd2ecf1c9984e845ca02ab07e206
+  deps/unitree_mujoco:
+    type: git
+    url: https://github.com/unitreerobotics/unitree_mujoco
+    version: 1eb6642e3f3fdfb7fb13a9794fd6a2dd93ea0e7d     # then: git apply ../../patches/unitree_mujoco.local.patch
+  deps/unitree_ros:
+    type: git
+    url: https://github.com/unitreerobotics/unitree_ros
+    version: 157ff950351e5f535e03c5d85a16b7d594b3dbcc     # only robots/g1_description is used: git sparse-checkout set robots/g1_description
+  src/third_party/unitree_ros2:
+    type: git
+    url: https://github.com/unitreerobotics/unitree_ros2
+    version: 668d1ec5a05d1c38d3306bdca7d59f2ba3581a88      # only cyclonedds_ws/src/unitree/{unitree_api,unitree_go,unitree_hg} and example/src are built; Jazzy apt RMW is used
