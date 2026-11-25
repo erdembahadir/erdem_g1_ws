@@ -1,0 +1,18 @@
+# Observer/bridge container for the Unitree G1 Orin (aarch64, JetPack 5 host, Ubuntu 20.04) running ROS 2 Jazzy (Ubuntu 24.04).
+# Only what g1_arm_bridge + g1_description need. No MoveIt, no GUI.
+FROM ros:jazzy-ros-base
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ros-jazzy-rmw-cyclonedds-cpp \
+        ros-jazzy-rosidl-generator-dds-idl \
+        ros-jazzy-pinocchio \
+        ros-jazzy-control-msgs \
+        ros-jazzy-robot-state-publisher \
+        ros-jazzy-xacro \
+        ros-jazzy-urdf \
+        python3-colcon-common-extensions \
+        python3-vcstool \
+        git build-essential cmake iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /ws
+CMD ["sleep", "infinity"]

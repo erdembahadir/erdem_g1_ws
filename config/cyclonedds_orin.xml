@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ORIN, inside the erdem_g1 container (--net=host): scripts in docker/. Read-only observer/bridge participant.
+     - eth0 (192.168.123.164) = robot network: this is where Unitree's /lowstate, /lowcmd and Dex3 topics live.
+     - wlan0 (192.168.1.164) = lab Wi-Fi: the only path to the laptop.
+     - AllowMulticast = spdp: multicast only for participant discovery on both interfaces; no data multicast, so nothing is flooded to the
+       Wi-Fi. Readers advertise unicast data locators, so Unitree's writers send us their data by unicast on eth0.
+     - No explicit Peers needed as long as SPDP multicast works on both networks. If the laptop is not discovered over Wi-Fi (access point
+       drops multicast), add its address below, e.g. <Peer address="192.168.1.XXX"/> (the laptop config already points at the Orin).
+     The robot's own DDS participants are not forwarded to the laptop by this participant: the laptop only sees what the bridge publishes.
+     Needs CycloneDDS with multiple-interface support (Jazzy's 0.10.5: checked in docker/README). -->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface name="eth0" priority="default" multicast="default"/>
+        <NetworkInterface name="wlan0" priority="default" multicast="default"/>
+      </Interfaces>
+      <AllowMulticast>spdp</AllowMulticast>
+    </General>
+    <Discovery>
+      <Peers>
+        <!-- <Peer address="192.168.1.XXX"/>  laptop, only if SPDP multicast does not reach it -->
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

@@ -89,12 +89,18 @@ class G1ArmBridge : public rclcpp::Node {
     if (urdf_xml.empty()) throw std::runtime_error("parameter robot_description (URDF xml) is required for joint limits");
     loadLimits(urdf_xml);
     output_mode_ = output_mode;
-    if (output_mode_ != "lowcmd") throw std::runtime_error("output_mode '" + output_mode_ + "' is not implemented (only 'lowcmd')");
+    // output_mode: "lowcmd" (rt/lowcmd, implemented), "arm_sdk" (rt/arm_sdk, NOT implemented yet), "none" (observer: /lowstate + Dex3 state ->
+    // /joint_states only; NO command publishers and NO action servers, i.e. MoveIt goals cannot be executed against it)
+    none_mode_ = output_mode_ == "none";
+    if (output_mode_ == "arm_sdk") throw std::runtime_error("output_mode 'arm_sdk' is not implemented in this phase (use 'none' on the real robot)");
+    if (output_mode_ != "lowcmd" && !none_mode_) throw std::runtime_error("unknown output_mode '" + output_mode_ + "' (lowcmd | arm_sdk | none)");
+    hand_state_topic_[0] = declare_parameter<std::string>("hand_state_topic_left", "/dex3/left/state");
+    hand_state_topic_[1] = declare_parameter<std::string>("hand_state_topic_right", "/dex3/right/state");
     // single-publisher guard: /lowcmd and /dex3/*/cmd publishers are created only after the startup check passed (activatePublishers),
     // so a second instance that refuses to start never shows up as a publisher and cannot disturb the running one.
     guard_enabled_ = declare_parameter<bool>("single_publisher_guard", true);
     guard_startup_wait_ = declare_parameter<double>("guard_startup_wait", 1.0);
-    guard_period_ = declare_parameter<double>("guard_period", 0.5);
+    guard_period_ = declare_parameter<double>("guard_period", 0.1);
     const std::string gm_xml = declare_parameter<std::string>("gravity_model_description", "");   // empty: use robot_description
     gc_ = std::make_unique<GravityCompensator>(gm_xml.empty() ? urdf_xml : gm_xml);
     gravity_model_is_robot_ = gm_xml.empty();
@@ -106,9 +112,9 @@ class G1ArmBridge : public rclcpp::Node {
         "/lowstate", 10, [this](unitree_hg::msg::LowState::SharedPtr m) { onLowState(*m); });
     if (hand_state_source_ == "topic") {
       hand_state_sub_[0] = create_subscription<unitree_hg::msg::HandState>(
-          "/lf/dex3/left/state", 10, [this](unitree_hg::msg::HandState::SharedPtr m) { onHandState(0, *m); });
+          hand_state_topic_[0], 10, [this](unitree_hg::msg::HandState::SharedPtr m) { onHandState(0, *m); });
       hand_state_sub_[1] = create_subscription<unitree_hg::msg::HandState>(
-          "/lf/dex3/right/state", 10, [this](unitree_hg::msg::HandState::SharedPtr m) { onHandState(1, *m); });
+          hand_state_topic_[1], 10, [this](unitree_hg::msg::HandState::SharedPtr m) { onHandState(1, *m); });
     }
     js_pub_ = create_publisher<sensor_msgs::msg::JointState>("/joint_states", 10);
     track_pub_ = create_publisher<std_msgs::msg::Float64>("~/arm_tracking_error", 10);
@@ -117,20 +123,24 @@ class G1ArmBridge : public rclcpp::Node {
     gc_pub_ = create_publisher<sensor_msgs::msg::JointState>("~/gravity_check", 10);   // position = model tau_g, velocity = applied torque, effort = feed-forward tau
     hold_pub_ = create_publisher<sensor_msgs::msg::JointState>("~/hold_q", rclcpp::QoS(1).transient_local().reliable());  // legs+waist hold reference
 
-    makeController("left_arm_controller", kFirstArmMotor, 7);
-    makeController("right_arm_controller", kFirstArmMotor + 7, 7);
-    makeController("left_hand_controller", kLeftHand, kNumHandMotors);
-    makeController("right_hand_controller", kRightHand, kNumHandMotors);
-
-    control_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / control_rate), [this] { controlTick(); });
-    hand_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / hand_rate), [this] { handTick(); });
+    if (!none_mode_) {   // none: no action servers, no command timers
+      makeController("left_arm_controller", kFirstArmMotor, 7);
+      makeController("right_arm_controller", kFirstArmMotor + 7, 7);
+      makeController("left_hand_controller", kLeftHand, kNumHandMotors);
+      makeController("right_hand_controller", kRightHand, kNumHandMotors);
+      control_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / control_rate), [this] { controlTick(); });
+      hand_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / hand_rate), [this] { handTick(); });
+    }
     js_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / js_rate), [this] { jointStateTick(); });
 
     logStartup(output_mode);
     guard_start_ = now();
-    if (guard_enabled_) {
-      RCLCPP_INFO(get_logger(), "single-publisher guard ON: waiting %.1f s for discovery before creating the /lowcmd and /dex3/*/cmd publishers, then checking every %.1f s", guard_startup_wait_, guard_period_);
+    if (none_mode_) {
+      RCLCPP_INFO(get_logger(), "output_mode none: observer only, no command publishers, no action servers; foreign publishers on %s will be listed after %.1f s (information only)", "/lowcmd, /arm_sdk, /dex3/*/cmd", guard_startup_wait_);
       guard_timer_ = create_wall_timer(std::chrono::duration<double>(0.1), [this] { guardTick(); });
+    } else if (guard_enabled_) {
+      RCLCPP_INFO(get_logger(), "single-publisher guard ON (%s): waiting %.1f s for discovery before creating the command publishers, then checking every %.2f s", guardTopicsText().c_str(), guard_startup_wait_, guard_period_);
+      guard_timer_ = create_wall_timer(std::chrono::duration<double>(0.05), [this] { guardTick(); });
     } else {
       RCLCPP_WARN(get_logger(), "single_publisher_guard is OFF: nothing prevents a second /lowcmd publisher");
       activatePublishers();
@@ -339,6 +349,14 @@ class G1ArmBridge : public rclcpp::Node {
     RCLCPP_INFO(get_logger(), "publishers on /lowcmd and /dex3/{left,right}/cmd created");
   }
 
+  // guarded topics per output mode: lowcmd -> /lowcmd + /dex3/*/cmd; arm_sdk -> /arm_sdk + /dex3/*/cmd (the onboard controller publishes /lowcmd,
+  // so it is not checked); none -> nothing (informational listing only)
+  std::vector<std::string> guardTopics() const {
+    if (none_mode_) return {};
+    return {output_mode_ == "arm_sdk" ? "/arm_sdk" : "/lowcmd", "/dex3/left/cmd", "/dex3/right/cmd"};
+  }
+  std::string guardTopicsText() const { std::string t; for (const auto &x : guardTopics()) t += (t.empty() ? "" : ", ") + x; return t; }
+
   // Publishers on the guarded topics that are not ours. rmw_cyclonedds reports endpoint GIDs that differ from rclcpp's publisher GID, so
   // ownership is decided by count: once our publishers exist, exactly one endpoint per topic with our own node name and namespace is
   // ours; everything else (including a second instance of this node, which has the same name) is foreign.
@@ -346,7 +364,7 @@ class G1ArmBridge : public rclcpp::Node {
     std::vector<std::string> others;
     const int own_per_topic = activated_ ? 1 : 0;
     const std::string my_name = get_name(), my_ns = get_namespace();
-    for (const char *topic : {"/lowcmd", "/dex3/left/cmd", "/dex3/right/cmd"}) {
+    for (const auto &topic : guardTopics()) {
       int own_left = own_per_topic;
       for (const auto &info : get_publishers_info_by_topic(topic)) {
         if (own_left > 0 && info.node_name() == my_name && info.node_namespace() == my_ns) { --own_left; continue; }
@@ -367,6 +385,18 @@ class G1ArmBridge : public rclcpp::Node {
   void guardTick() {
     if (guard_tripped_) return;
     const auto t_now = now();
+    if (none_mode_) {   // information only, once
+      if ((t_now - guard_start_).seconds() < guard_startup_wait_) return;
+      for (const char *topic : {"/lowcmd", "/arm_sdk", "/dex3/left/cmd", "/dex3/right/cmd"}) {
+        const auto infos = get_publishers_info_by_topic(topic);
+        std::string names;
+        for (const auto &i : infos) names += (names.empty() ? "" : ", ") + i.node_name();
+        RCLCPP_INFO(get_logger(), "foreign publishers on %s: %zu%s%s", topic, infos.size(), names.empty() ? "" : "  (nodes: ", names.empty() ? "" : (names + ")").c_str());
+      }
+      RCLCPP_INFO(get_logger(), "this node itself creates no command publishers (output_mode none)");
+      guard_timer_->cancel();
+      return;
+    }
     if (!activated_) {
       if ((t_now - guard_start_).seconds() < guard_startup_wait_) return;
       const auto others = otherPublishers();
@@ -467,6 +497,10 @@ class G1ArmBridge : public rclcpp::Node {
 
   void jointStateTick() {
     if (!have_state_) return;
+    if (hand_state_source_ == "topic" && !(hand_state_seen_[0] && hand_state_seen_[1])) {   // do not show open hands for a closed/unknown hand
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "waiting for Dex3 state on %s and %s before publishing /joint_states", hand_state_topic_[0].c_str(), hand_state_topic_[1].c_str());
+      return;
+    }
     sensor_msgs::msg::JointState js;
     js.header.stamp = now();
     js.name.reserve(kNumJoints); js.position.reserve(kNumJoints); js.velocity.reserve(kNumJoints);
@@ -481,7 +515,7 @@ class G1ArmBridge : public rclcpp::Node {
     for (int i = 0; i < kFirstArmMotor; ++i) dv.data = std::max(dv.data, std::fabs(q_[i] - hold_q_[i]));
     track_pub_->publish(tr);
     dev_pub_->publish(dv);
-    if (++js_count_ % 10 == 0) {   // 10 Hz: model gravity torque vs the torque the simulator applies, waist + arms
+    if (!none_mode_ && ++js_count_ % 10 == 0) {   // 10 Hz: model gravity torque vs the torque the simulator applies, waist + arms
       sensor_msgs::msg::JointState gc;
       gc.header.stamp = js.header.stamp;
       for (int i = 12; i < kNumBody; ++i) {
@@ -514,8 +548,9 @@ class G1ArmBridge : public rclcpp::Node {
   rclcpp::Time last_lowstate_{0, 0, RCL_ROS_TIME}, last_tick_{0, 0, RCL_ROS_TIME};
   std::unique_ptr<ArmOutput> out_;
   std::string output_mode_;
-  bool guard_enabled_{true}, activated_{false}, guard_tripped_{false};
-  double guard_startup_wait_{1.0}, guard_period_{0.5};
+  bool guard_enabled_{true}, activated_{false}, guard_tripped_{false}, none_mode_{false};
+  std::array<std::string, 2> hand_state_topic_;
+  double guard_startup_wait_{1.0}, guard_period_{0.1};
   int exit_code_{0};
   rclcpp::Time guard_start_{0, 0, RCL_ROS_TIME}, last_guard_check_{0, 0, RCL_ROS_TIME};
   rclcpp::TimerBase::SharedPtr guard_timer_;

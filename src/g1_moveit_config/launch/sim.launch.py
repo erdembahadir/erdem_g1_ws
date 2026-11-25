@@ -28,6 +28,8 @@ def generate_launch_description():
     ld.add_action(DeclareLaunchArgument("sim_hands", default_value="dex3",
                                         description="dex3: simulator runs scene_29dof_dex3 (Dex3 over rt/dex3/*): hand_state_source topic, gravity model = Dex3 URDF. "
                                                     "rubber: original scene_29dof (no hand simulation): command_echo, no-hand gravity model"))
+    ld.add_action(DeclareLaunchArgument("output_mode", default_value="lowcmd",
+                                        description="lowcmd (default) | none (observer: /joint_states only, no command publishers, no action servers; MoveIt cannot execute)"))
     ld.add_action(DeclareLaunchArgument("hand_state_source", default_value="auto",
                                         description="auto (follows sim_hands), command_echo (hand state = commanded q) or topic (/lf/dex3/*/state)"))
     for f in ("static_virtual_joint_tfs", "rsp", "move_group"):
@@ -65,7 +67,9 @@ def generate_launch_description():
         kd = [1.0] * 15 + [float(LaunchConfiguration("arm_kd").perform(context))] * 14
         return [Node(package="g1_arm_bridge", executable="g1_arm_bridge", output="screen",
                      parameters=[moveit_config.robot_description,
-                                 {"hand_state_source": hss, "output_mode": "lowcmd",
+                                 {"hand_state_source": hss, "output_mode": LaunchConfiguration("output_mode").perform(context),
+                                  # the simulator publishes the Dex3 state on rt/lf/dex3/*/state (the real robot: /dex3/*/state, the bridge default)
+                                  "hand_state_topic_left": "/lf/dex3/left/state", "hand_state_topic_right": "/lf/dex3/right/state",
                                   "body_kp": kp, "body_kd": kd,
                                   "gravity_comp": LaunchConfiguration("gravity_comp").perform(context).lower() == "true",
                                   "gravity_comp_scale": float(LaunchConfiguration("gravity_comp_scale").perform(context)),

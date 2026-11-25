@@ -32,7 +32,8 @@ Tracked in git: `src/g1_description`, `src/g1_moveit_config`, `src/g1_arm_bridge
 - `deps/`     third-party sources (git clones, NOT tracked; see deps.repos and Fresh setup)
 - `patches/`  local patches (unitree_mujoco) and build-flag notes
 - `config/`   `cyclonedds_lo.xml` (sim, iface `lo`), `cyclonedds_real.xml` (iface `enp12s0`)
-- `scripts/`  `g1_shell.sh` (clean launcher), `sdk2_run.sh` (run unitree_sdk2 C++ binaries with their bundled DDS libs), `run_sim.sh`, `run_bridge_stack.sh`, `g1_stop_all.sh`, `g1_status.sh`, `lib/procmgr.sh` (PID-file process management)
+- `docker/`   Orin container files (observer, see "Real robot")
+- `scripts/`  `g1_shell.sh` (clean launcher: sim|real|wifi), `sdk2_run.sh` (run unitree_sdk2 C++ binaries with their bundled DDS libs), `run_sim.sh`, `run_bridge_stack.sh`, `g1_stop_all.sh`, `g1_status.sh`, `lib/procmgr.sh` (PID-file process management)
 - `.run/`     PID files (gitignored)
 - `.venv_sdk2/` Python 3.12 venv (with pip)
 
@@ -188,3 +189,12 @@ Results (Dex3 scene, robot on the ground, band attached; `scripts/tools/g1_dex3_
 | 3b-4 row 3 (hanging, rubber) | 4.7 / 2.6 | 0.0065 | 0.074 | |
 | rubber on the ground (regression) | 4.6 / 5.7 | 0.0065 | 0.040 | all pass |
 | **Dex3 on the ground** | **3.7 / 4.4** | 0.0088 | 0.072 | all pass; hand goals track within 0.049 rad (lag) |
+
+## Real robot (Orin) - read-only observer (Phase 5a)
+Shared lab G1 EDU 29-DoF + Dex3. **Nothing in this phase may publish `/lowcmd`, `/arm_sdk`, `/dex3/*/cmd` or `/api/*`.** The bridge runs on the Orin only with `output_mode:=none`.
+- Orin: aarch64, Ubuntu 20.04 / JetPack 5 (ROS 2 Foxy on the host, other people's environments - never use them), Docker 24 (lab-approved, needs sudo), `eth0` 192.168.123.164 (robot), `wlan0` 192.168.1.164 (lab Wi-Fi). The laptop reaches it only over Wi-Fi (`wlp0s20f3`, 192.168.1.x). Only `~/erdem_g1_ws` on the Orin is ours.
+- **Bridge `output_mode`**: `lowcmd` (sim; `/lowcmd` + `/dex3/*/cmd`), `arm_sdk` (not implemented), `none` (observer: `/lowstate` + Dex3 state -> `/joint_states` only; no command publishers and no action servers, so MoveIt cannot execute against it). Guard topics per mode: lowcmd -> `/lowcmd` + `/dex3/*/cmd`; arm_sdk -> `/arm_sdk` + `/dex3/*/cmd` (the onboard controller publishes `/lowcmd`, so it is not checked); none -> no guard, the bridge logs foreign publishers on all four command topics once at startup. Guard check interval 0.1 s. `hand_state_source:=topic` reads `/dex3/{left,right}/state` (`hand_state_topic_left/right`; sim.launch.py passes the simulator's `/lf/dex3/*/state`); `/joint_states` is not published until both hand states have arrived (a warning says what is missing).
+- **DDS**: `config/cyclonedds_orin.xml` (container on the Orin: `eth0` + `wlan0`, `AllowMulticast spdp` = multicast only for discovery, data is unicast, no explicit peers needed if SPDP multicast works; laptop peer line commented in) and `config/cyclonedds_wifi.xml` (laptop: `wlp0s20f3`, `spdp`, peer 192.168.1.164). `scripts/g1_shell.sh wifi` uses the latter. Both parse and run with Jazzy's CycloneDDS 0.10.5. The laptop only sees the participant of the bridge container; the robot's own participants and `/lowstate` stay on `eth0`. **Never subscribe to `/lowstate` (~1 kHz) or `/lowcmd` from the laptop over Wi-Fi**; use `/joint_states` (100 Hz).
+- **Docker** (`docker/`, run on the Orin with sudo): `build.sh` (image `erdem_g1:jazzy`, arm64 `ros:jazzy-ros-base` + cyclonedds RMW, dds-idl generator, pinocchio, control_msgs, robot_state_publisher, xacro, colcon, vcstool; no MoveIt), `run.sh` (detached `erdem_g1`, `--net=host`, `--restart no`, `--cap-drop=ALL`, workspace at `/ws`, uid/gid 1000), `exec.sh` (shell with `env_robot.sh`: Jazzy + `/ws/install`, RMW cyclonedds, `cyclonedds_orin.xml`, domain 0, prompt `[g1-orin]`), `stop.sh`; inside: `/ws/docker/build_ws.sh` (imports only unitree_ros2 from `docker/deps_orin.repos`, builds g1_arm_bridge + g1_description).
+- **Deploy** from the laptop: `scripts/deploy_orin.sh` (dry run, shows the list) then `scripts/deploy_orin.sh --go`: rsync of `git ls-files` only, over the SSH master socket, into `~/erdem_g1_ws`, never `--delete`.
+- Sim tests of this phase: `scripts/tools/g1_none_mode_test.py` (output_mode none: `/joint_states` 100 Hz, 43 joints, no command topic, no action server), `g1_guard_test.py` and `g1_moveit_test.py` re-run in lowcmd mode: all pass (guard reaction 0.07 s after the foreign publisher, publisher removed after 0.32 s).

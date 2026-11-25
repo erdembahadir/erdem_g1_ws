@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start a clean interactive G1 shell. ~/.bashrc is never loaded (no zenoh / Jackal env).
-# Usage: g1_shell.sh sim|real [--py]
+# Usage: g1_shell.sh sim|real|wifi [--py]
 set -e
 WS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="$1"; PY=0
@@ -8,7 +8,8 @@ MODE="$1"; PY=0
 case "$MODE" in
   sim)  XML="$WS/config/cyclonedds_lo.xml";   IFACE=lo ;;
   real) XML="$WS/config/cyclonedds_real.xml"; IFACE=enp12s0 ;;
-  *) echo "usage: $(basename "$0") sim|real [--py]" >&2; exit 1 ;;
+  wifi) XML="$WS/config/cyclonedds_wifi.xml"; IFACE=wlp0s20f3 ;;   # observe the real robot over the lab Wi-Fi (never publish commands from here)
+  *) echo "usage: $(basename "$0") sim|real|wifi [--py]" >&2; exit 1 ;;
 esac
 if [ "$PY" = 1 ] && [ ! -x "$WS/.venv_sdk2/bin/python" ]; then
   echo "g1_shell: $WS/.venv_sdk2 not found" >&2; exit 1
