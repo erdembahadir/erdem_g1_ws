@@ -1,0 +1,28 @@
+// Laptop side: zenoh-bridge-ros2dds 1.10.2 (deps/zenoh), scripts/run_zenoh_laptop.sh inside `g1_shell.sh wifi`.
+// DDS side: lo only (config/cyclonedds_wifi.xml), domain 0. Zenoh side: CLIENT connecting to the Orin only; no multicast scouting, no gossip,
+// so it can never find or join the Jackal zenoh router (192.168.1.110:7447) of the lab Wi-Fi.
+// Mirror of the Orin allow-list: here the interfaces are the local subscribers/clients that the remote publishers/servers serve.
+// Everything not listed (/lowstate, /lowcmd, /arm_sdk, /arm_sdk_dryrun, /dex3/*, /lf/*, /api/*, ...) is not routed (allow and deny cannot be mixed).
+{
+  mode: "client",
+  plugins: {
+    ros2dds: {
+      domain: 0,
+      allow: {
+        publishers: [],
+        subscribers: ["/joint_states", "/g1_arm_bridge/diagnostics"],
+        service_servers: [],
+        service_clients: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release"],
+        action_servers: [],
+        action_clients: [
+          "/left_arm_controller/follow_joint_trajectory",
+          "/right_arm_controller/follow_joint_trajectory",
+          "/left_hand_controller/follow_joint_trajectory",
+          "/right_hand_controller/follow_joint_trajectory"
+        ],
+      },
+    },
+  },
+  connect: { endpoints: ["tcp/192.168.1.164:7447"] },
+  scouting: { multicast: { enabled: false }, gossip: { enabled: false } },
+}

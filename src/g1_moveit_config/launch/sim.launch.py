@@ -10,7 +10,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from moveit_configs_utils import MoveItConfigsBuilder
 from moveit_configs_utils.launch_utils import DeclareBooleanLaunchArg
@@ -32,10 +32,13 @@ def generate_launch_description():
                                         description="lowcmd (default) | none (observer: /joint_states only, no command publishers, no action servers; MoveIt cannot execute)"))
     ld.add_action(DeclareLaunchArgument("hand_state_source", default_value="auto",
                                         description="auto (follows sim_hands), command_echo (hand state = commanded q) or topic (/lf/dex3/*/state)"))
+    ld.add_action(DeclareBooleanLaunchArg("start_moveit", default_value=True))   # false: bridge only (the Orin / "orin side" of the zenoh test)
+    ld.add_action(DeclareBooleanLaunchArg("start_bridge", default_value=True))   # false: MoveIt only (the laptop side of the zenoh test)
     for f in ("static_virtual_joint_tfs", "rsp", "move_group"):
-        ld.add_action(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(pkg / "launch" / f"{f}.launch.py"))))
+        ld.add_action(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(pkg / "launch" / f"{f}.launch.py")),
+                                               condition=IfCondition(LaunchConfiguration("start_moveit"))))
     ld.add_action(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(pkg / "launch" / "moveit_rviz.launch.py")),
-                                           condition=IfCondition(LaunchConfiguration("use_rviz"))))
+                                           condition=IfCondition(PythonExpression(["'", LaunchConfiguration("use_rviz"), "' == 'True' and '", LaunchConfiguration("start_moveit"), "' == 'True'"]))))
     ld.add_action(DeclareLaunchArgument("arm_kp", default_value="50.0", description="kp of body motors 15-28 (arms); example value 50"))
     ld.add_action(DeclareLaunchArgument("arm_kd", default_value="1.0", description="kd of body motors 15-28 (arms); example value 1.0"))
 
@@ -49,6 +52,8 @@ def generate_launch_description():
     ld.add_action(DeclareLaunchArgument("goal_tolerance", default_value="0.03", description="default goal tolerance of the bridge [rad]"))
 
     def bridge(context):
+        if LaunchConfiguration("start_bridge").perform(context).lower() != "true":
+            return []
         hands = LaunchConfiguration("sim_hands").perform(context)
         if hands not in ("dex3", "rubber"):
             raise RuntimeError("sim_hands must be dex3 or rubber")

@@ -11,7 +11,13 @@ for f in "$PM_RUN"/*.pid; do
   if ! pm_alive "$PM_pid"; then echo "  $PM_component: NOT RUNNING (stale PID file, pid $PM_pid)"
   elif [ "$(pm_starttime "$PM_pid")" != "$PM_starttime_ticks" ]; then echo "  $PM_component: stale (pid $PM_pid was reused)"
   elif ! pm_identity_ok; then echo "  $PM_component: pid $PM_pid ALIVE but cmdline/exe differ from the record (still starting?)"
-  else echo "  $PM_component: running, pid $PM_pid pgid $PM_pgid since $PM_started  [$(pm_b64_text "$PM_cmdline_b64" | cut -c1-100)]"; fi
+  else echo "  $PM_component: running, pid $PM_pid pgid $PM_pgid since $PM_started  [$(pm_b64_text "$PM_cmdline_b64" | cut -c1-100)]"
+    case "$PM_component" in zenoh*)   # zenoh bridge: sockets of that pid (listen / established) and the last log lines
+      ss -Htnpa 2>/dev/null | grep "pid=$PM_pid," | awk '{printf "      %-10s %s -> %s\n", $1, $4, $5}'
+      if ss -Htnpa 2>/dev/null | grep "pid=$PM_pid," | grep -q "192.168.1.110"; then echo "      !!! CONNECTED TO THE JACKAL ZENOH ROUTER 192.168.1.110: stop this bridge (scripts/g1_stop_all.sh)"; fi
+      [ -f "$PM_RUN/$PM_component.log" ] && tail -n 2 "$PM_RUN/$PM_component.log" | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-150 | sed 's/^/      log: /' ;;
+    esac
+  fi
 done
 [ $n -eq 0 ] && echo "  (none)"
 echo "== orphan candidates (my unitree_mujoco / g1_arm_bridge / move_group without a PID file)"

@@ -75,6 +75,7 @@ PM_ORPHAN_EXES=(
   "$(readlink -f "$PM_WS/deps/unitree_mujoco/simulate/build/unitree_mujoco" 2>/dev/null)"
   "$(readlink -f "$PM_WS/install/g1_arm_bridge/lib/g1_arm_bridge/g1_arm_bridge" 2>/dev/null)"
   "/opt/ros/jazzy/lib/moveit_ros_move_group/move_group"
+  "$(readlink -f "$PM_WS/deps/zenoh/bin1.10.2/zenoh-bridge-ros2dds" 2>/dev/null)"
 )
 pm_tracked_pids_and_pgids() {   # prints "pid <n>" / "pgid <n>" for every live PID file
   local f; for f in "$PM_RUN"/*.pid; do [ -f "$f" ] || continue; pm_load "$f" && pm_same_process && { echo "pid $PM_pid"; echo "pgid $PM_pgid"; }; done

@@ -1,23 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- LAPTOP, real-robot observation over the lab Wi-Fi (scripts/g1_shell.sh wifi). Observation only: the laptop must never publish commands.
-     - interface wlp0s20f3 (lab network 192.168.1.x); no robot Ethernet.
-     - AllowMulticast = spdp: multicast is used for participant discovery only; all data is unicast (Wi-Fi multicast is slow and often blocked).
-     - Peer 192.168.1.164 = the Orin's Wi-Fi address (wlan0): discovery works by unicast even if the access point drops multicast.
-     The only participant on the Orin that the laptop can see is the one in the erdem_g1 container (config/cyclonedds_orin.xml); the high-rate
-     /lowstate stays on the robot network (eth0) unless somebody on the laptop explicitly subscribes to it. Do NOT subscribe to /lowstate
-     (about 1 kHz) or /lowcmd from the laptop over Wi-Fi: subscribe to /joint_states (100 Hz from the bridge). -->
+<!-- LAPTOP, real-robot observation (scripts/g1_shell.sh wifi). DDS stays on the loopback interface ONLY: the laptop does not speak DDS over
+     Wi-Fi. The Orin is reached through zenoh-bridge-ros2dds (scripts/run_zenoh_laptop.sh, client mode) which exposes only the allow-listed
+     interfaces of config/zenoh_orin.json5 as local DDS topics (/joint_states, the controller actions, ...) in this domain (0).
+     Careful: the simulator (scripts/run_sim.sh) also uses lo + domain 0: do not run a sim and the real-robot view at the same time. -->
 <CycloneDDS xmlns="https://cdds.io/config">
   <Domain Id="any">
     <General>
       <Interfaces>
-        <NetworkInterface name="wlp0s20f3" priority="default" multicast="default"/>
+        <NetworkInterface name="lo" priority="default" multicast="default"/>
       </Interfaces>
-      <AllowMulticast>spdp</AllowMulticast>
     </General>
-    <Discovery>
-      <Peers>
-        <Peer address="192.168.1.164"/>
-      </Peers>
-    </Discovery>
   </Domain>
 </CycloneDDS>

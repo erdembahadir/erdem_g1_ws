@@ -12,7 +12,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-jazzy-urdf \
         python3-colcon-common-extensions \
         python3-vcstool \
-        git build-essential cmake iproute2 \
+        git build-essential cmake iproute2 ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
+# zenoh-bridge-ros2dds: laptop link over Wi-Fi (DDS is eth0-only on the Orin). Pinned release, official arm64 standalone build, sha256 verified.
+ARG ZENOH_VERSION=1.10.2
+ARG ZENOH_SHA256=af4ee9ee4b442a88dcff9051c56ff853025efbaf6ffb8405f7bc24a761b7b9da
+RUN curl -fsSL -o /tmp/zenoh.zip "https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/download/${ZENOH_VERSION}/zenoh-plugin-ros2dds-${ZENOH_VERSION}-aarch64-unknown-linux-gnu-standalone.zip" \
+    && echo "${ZENOH_SHA256}  /tmp/zenoh.zip" | sha256sum -c - \
+    && unzip -j /tmp/zenoh.zip zenoh-bridge-ros2dds -d /usr/local/bin \
+    && chmod 755 /usr/local/bin/zenoh-bridge-ros2dds && rm /tmp/zenoh.zip
 WORKDIR /ws
 CMD ["sleep", "infinity"]

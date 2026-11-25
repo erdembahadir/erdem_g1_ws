@@ -8,7 +8,7 @@ MODE="$1"; PY=0
 case "$MODE" in
   sim)  XML="$WS/config/cyclonedds_lo.xml";   IFACE=lo ;;
   real) XML="$WS/config/cyclonedds_real.xml"; IFACE=enp12s0 ;;
-  wifi) XML="$WS/config/cyclonedds_wifi.xml"; IFACE=wlp0s20f3 ;;   # observe the real robot over the lab Wi-Fi (never publish commands from here)
+  wifi) XML="$WS/config/cyclonedds_wifi.xml"; IFACE=lo ;;   # real-robot view: DDS on lo only, the Orin is reached through zenoh-bridge-ros2dds (scripts/run_zenoh_laptop.sh); never publish commands from here
   *) echo "usage: $(basename "$0") sim|real|wifi [--py]" >&2; exit 1 ;;
 esac
 if [ "$PY" = 1 ] && [ ! -x "$WS/.venv_sdk2/bin/python" ]; then

@@ -1,0 +1,31 @@
+// Orin side (inside the erdem_g1 container): zenoh-bridge-ros2dds 1.10.2, started by docker/run_zenoh_orin.sh.
+// DDS side: the container's CYCLONEDDS_URI = config/cyclonedds_orin.xml (eth0 only), domain 0.
+// Zenoh side: router listening ONLY on the Wi-Fi address; no multicast scouting, no gossip, no outgoing connections. The lab Wi-Fi also has a
+// Jackal zenoh router at 192.168.1.110:7447: this bridge never connects to it (no connect endpoints, scouting off).
+// Allow-list: the bridge refuses to have both `allow` and `deny`; with `allow` an interface type that is empty or absent means NOTHING of that
+// type is routed. So /lowstate, /lowcmd, /arm_sdk, /arm_sdk_dryrun, /dex3/*, /lf/*, /api/*, /rosout, ... are all denied by omission.
+// NOTE: /g1_arm_bridge/diagnostics and the engage/release services are allow-listed ahead of time; the bridge does not provide them yet.
+{
+  mode: "router",
+  plugins: {
+    ros2dds: {
+      domain: 0,
+      allow: {
+        publishers: ["/joint_states", "/g1_arm_bridge/diagnostics"],
+        subscribers: [],
+        service_servers: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release"],
+        service_clients: [],
+        action_servers: [
+          "/left_arm_controller/follow_joint_trajectory",
+          "/right_arm_controller/follow_joint_trajectory",
+          "/left_hand_controller/follow_joint_trajectory",
+          "/right_hand_controller/follow_joint_trajectory"
+        ],
+        action_clients: [],
+      },
+    },
+  },
+  listen: { endpoints: ["tcp/192.168.1.164:7447"] },
+  connect: { endpoints: [] },
+  scouting: { multicast: { enabled: false }, gossip: { enabled: false } },
+}

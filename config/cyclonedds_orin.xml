@@ -1,26 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- ORIN, inside the erdem_g1 container (--net=host): scripts in docker/. Read-only observer/bridge participant.
-     - eth0 (192.168.123.164) = robot network: this is where Unitree's /lowstate, /lowcmd and Dex3 topics live.
-     - wlan0 (192.168.1.164) = lab Wi-Fi: the only path to the laptop.
-     - AllowMulticast = spdp: multicast only for participant discovery on both interfaces; no data multicast, so nothing is flooded to the
-       Wi-Fi. Readers advertise unicast data locators, so Unitree's writers send us their data by unicast on eth0.
-     - No explicit Peers needed as long as SPDP multicast works on both networks. If the laptop is not discovered over Wi-Fi (access point
-       drops multicast), add its address below, e.g. <Peer address="192.168.1.XXX"/> (the laptop config already points at the Orin).
-     The robot's own DDS participants are not forwarded to the laptop by this participant: the laptop only sees what the bridge publishes.
-     Needs CycloneDDS with multiple-interface support (Jazzy's 0.10.5: checked in docker/README). -->
+<!-- ORIN, inside the erdem_g1 container (--net=host). Mirrors the robot's own ~/cyclonedds_ws/cyclonedds.xml: eth0 only, SPDP multicast only.
+     MEASURED on the robot: with eth0 + wlan0 in one participant /lowstate arrived at ~19 Hz with 2.4 s gaps and /dex3/left/state not at all;
+     with eth0 only /lowstate is ~1042 Hz and /dex3/left/state ~831 Hz. So: NO wlan0 (and no multi-homed DDS) in any DDS config on the Orin.
+     The laptop link is not DDS: it goes through zenoh-bridge-ros2dds over Wi-Fi (config/zenoh_orin.json5, config/zenoh_laptop.json5).
+     AllowMulticast spdp = multicast only for participant discovery, data is unicast. -->
 <CycloneDDS xmlns="https://cdds.io/config">
   <Domain Id="any">
     <General>
       <Interfaces>
         <NetworkInterface name="eth0" priority="default" multicast="default"/>
-        <NetworkInterface name="wlan0" priority="default" multicast="default"/>
       </Interfaces>
       <AllowMulticast>spdp</AllowMulticast>
     </General>
-    <Discovery>
-      <Peers>
-        <!-- <Peer address="192.168.1.XXX"/>  laptop, only if SPDP multicast does not reach it -->
-      </Peers>
-    </Discovery>
   </Domain>
 </CycloneDDS>
