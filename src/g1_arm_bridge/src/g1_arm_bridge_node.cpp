@@ -182,8 +182,8 @@ class G1ArmBridge : public rclcpp::Node {
     RCLCPP_INFO(get_logger(), "hands: kp %.2f kd %.2f, mode byte = id | (1<<4) enable, no CRC; Dex3 motor map (same for both hands):", hand_kp_, hand_kd_);
     for (const char *side : {"left", "right"})
       for (int k = 0; k < kNumHandMotors; ++k)
-        RCLCPP_INFO(get_logger(), "  %-30s -> /dex3/%s/cmd motor_cmd[%d] (mode 0x%02X), state /lf/dex3/%s/state motor_state[%d]",
-                    handJointName(side, k).c_str(), side, k, dex3Mode(k), side, k);
+        RCLCPP_INFO(get_logger(), "  %-30s -> /dex3/%s/cmd motor_cmd[%d] (mode 0x%02X), state %s motor_state[%d]",
+                    handJointName(side, k).c_str(), side, k, dex3Mode(k), hand_state_topic_[side[0] == 'l' ? 0 : 1].c_str(), k);
     RCLCPP_INFO(get_logger(), "gravity compensation: %s (scale %.2f, waist %s, tau clamp +-0.5*URDF effort, legs tau = 0); pinocchio model mass %.2f kg (%s), fixed base at pelvis",
                 gravity_comp_ ? "ON" : "OFF", gravity_comp_scale_, gravity_comp_waist_ ? "included" : "excluded", gc_->totalMass(),
                 gravity_model_is_robot_ ? "same URDF as MoveIt" : "separate gravity_model_description");
