@@ -19,6 +19,9 @@ Branch is a checkpoint made because the usage limit was running low. `main` (383
   - Sockets: router bridge listens only on 127.0.0.1:7447, client has one connection, no multicast scouting socket (UDP 7400.../9150... are the embedded DDS).
 - `docker/Dockerfile.orin` installs the arm64 bridge from `docker/vendor/` (version + sha256 pinned; build containers on the Orin cannot reach github.com:443). `deps.repos` header and README "Fresh setup" step 3b record URL + sha256.
 
+## OPEN - prerequisite of Phase 5c: authentication on the zenoh link
+Both bridges run with `auth: None` and `access_control` disabled, so anyone on the lab Wi-Fi can connect to `tcp/192.168.1.164:7447`. Today that exposes only `/joint_states`; once the `follow_joint_trajectory` action servers and `engage`/`release` services are live, any Wi-Fi client could send goals to the robot. **Do not enable any command path before** adding authentication on both bridges (usrpwd with credentials kept out of git, or TLS/mTLS) and testing that a client without credentials is rejected.
+
 ## Unfinished / untested
 - The Dockerfile change and `docker/run_zenoh_orin.sh` are **untested** (needs the Orin: `sudo docker/build.sh`). The arm64 binary was never run.
 - Real Wi-Fi path untested: `zenoh_orin.json5` binds the wlan0 address 192.168.1.164 (bind fails if DHCP changes it); the real laptop client never connected to the Orin. `/joint_states` rate and latency over Wi-Fi unknown.
