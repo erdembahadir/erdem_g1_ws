@@ -21,3 +21,6 @@ core.*
 
 # process management (scripts/g1_stop_all.sh)
 .run/
+
+# vendored binaries for the Orin image build (docker/vendor/README.md)
+docker/vendor/*.zip

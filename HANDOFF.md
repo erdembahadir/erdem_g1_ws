@@ -17,7 +17,7 @@ Branch is a checkpoint made because the usage limit was running low. `main` (383
   - `g1_moveit_test.py` through zenoh: ALL PASS (tip errors 2.30 / 2.33 mm, hand tests included).
   - `scripts/tools/g1_zenoh_denial_test.py 7 0`: ALL PASS. Domain 7 sees only `/joint_states` (91 Hz) + MoveIt's own topics; no `/lowstate`, `/lowcmd`, `/arm_sdk`, `/dex3/*`, `/lf/*`. Endpoints created on every denied topic in domain 7 changed nothing in domain 0.
   - Sockets: router bridge listens only on 127.0.0.1:7447, client has one connection, no multicast scouting socket (UDP 7400.../9150... are the embedded DDS).
-- `docker/Dockerfile.orin` now downloads the arm64 bridge (version + sha256 pinned). `deps.repos` header and README "Fresh setup" step 3b record URL + sha256.
+- `docker/Dockerfile.orin` installs the arm64 bridge from `docker/vendor/` (version + sha256 pinned; build containers on the Orin cannot reach github.com:443). `deps.repos` header and README "Fresh setup" step 3b record URL + sha256.
 
 ## Unfinished / untested
 - The Dockerfile change and `docker/run_zenoh_orin.sh` are **untested** (needs the Orin: `sudo docker/build.sh`). The arm64 binary was never run.

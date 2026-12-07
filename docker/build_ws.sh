@@ -7,7 +7,13 @@ set +u   # ROS setup files use unset variables
 source /opt/ros/jazzy/setup.bash
 set -u
 mkdir -p src/third_party
-echo "+ vcs import < docker/deps_orin.repos"
-vcs import < docker/deps_orin.repos
+# skip the import (needs github.com) when the checkout is already at the pinned commit
+PIN="$(awk '$1=="version:"{print $2}' docker/deps_orin.repos)"
+if [ "$(git -C src/third_party/unitree_ros2 rev-parse HEAD 2>/dev/null)" = "$PIN" ]; then
+  echo "src/third_party/unitree_ros2 already at $PIN: no import"
+else
+  echo "+ vcs import < docker/deps_orin.repos"
+  vcs import < docker/deps_orin.repos
+fi
 echo "+ colcon build --symlink-install --packages-up-to g1_arm_bridge g1_description"
 colcon build --symlink-install --packages-up-to g1_arm_bridge g1_description
