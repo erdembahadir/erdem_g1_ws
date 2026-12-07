@@ -504,12 +504,25 @@ class G1ArmBridge : public rclcpp::Node {
     sensor_msgs::msg::JointState js;
     js.header.stamp = now();
     js.name.reserve(kNumJoints); js.position.reserve(kNumJoints); js.velocity.reserve(kNumJoints);
+    std::string clamped;
+    double worst = 0.0;
     for (int i = 0; i < kNumJoints; ++i) {
+      const double over = std::max(lo_[i] - q_[i], q_[i] - hi_[i]);
+      if (over > 1e-6) {   // above float32 rounding of a value sitting exactly on the limit
+        char buf[160];
+        std::snprintf(buf, sizeof buf, " %s raw %.5f, limit %.5f, over %.5f rad;", std::string(jointName(i)).c_str(), q_[i], q_[i] < lo_[i] ? lo_[i] : hi_[i], over);
+        clamped += buf;
+        worst = std::max(worst, over);
+      }
       js.name.push_back(jointName(i));
       js.position.push_back(std::clamp(q_[i], lo_[i], hi_[i]));   // a joint pressed against its stop can read a few microradians beyond it; MoveIt rejects such start states
       js.velocity.push_back(isHandIdx(i) && hand_state_source_ == "command_echo" ? 0.0 : dq_[i]);
     }
     js_pub_->publish(js);
+    if (worst >= 0.01)
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "/joint_states clamped to the URDF limits, overshoot >= 0.01 rad (calibration or URDF-limit mismatch):%s", clamped.c_str());
+    else if (worst > 0.0)
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000, "/joint_states clamped to the URDF limits (small overshoot):%s", clamped.c_str());
     std_msgs::msg::Float64 tr, dv;
     for (int i = kFirstArmMotor; i < kNumBody; ++i) tr.data = std::max(tr.data, std::fabs(target_[i] - q_[i]));
     for (int i = 0; i < kFirstArmMotor; ++i) dv.data = std::max(dv.data, std::fabs(q_[i] - hold_q_[i]));
