@@ -29,9 +29,10 @@ def generate_launch_description():
                                         description="dex3: simulator runs scene_29dof_dex3 (Dex3 over rt/dex3/*): hand_state_source topic, gravity model = Dex3 URDF. "
                                                     "rubber: original scene_29dof (no hand simulation): command_echo, no-hand gravity model"))
     ld.add_action(DeclareLaunchArgument("output_mode", default_value="lowcmd",
-                                        description="lowcmd (default) | none (observer: /joint_states only, no command publishers, no action servers; MoveIt cannot execute)"))
+                                        description="lowcmd (default) | arm_sdk (needs run_sim.sh -a 1) | none (observer: /joint_states only, no command publishers, no action servers; MoveIt cannot execute)"))
     ld.add_action(DeclareLaunchArgument("hand_state_source", default_value="auto",
                                         description="auto (follows sim_hands), command_echo (hand state = commanded q) or topic (/lf/dex3/*/state)"))
+    ld.add_action(DeclareLaunchArgument("dry_run", default_value="false", description="arm_sdk: publish /arm_sdk_dryrun instead of /arm_sdk"))
     ld.add_action(DeclareBooleanLaunchArg("start_moveit", default_value=True))   # false: bridge only (the Orin / "orin side" of the zenoh test)
     ld.add_action(DeclareBooleanLaunchArg("start_bridge", default_value=True))   # false: MoveIt only (the laptop side of the zenoh test)
     for f in ("static_virtual_joint_tfs", "rsp", "move_group"):
@@ -70,6 +71,11 @@ def generate_launch_description():
         # gains: motors 0-12 kp 100, 13-14 kp 50 (waist roll/pitch), 15-28 arms (arm_kp), kd 1.0 (unitree_ros2 g1_low_level_example)
         kp = [100.0] * 13 + [50.0] * 2 + [float(LaunchConfiguration("arm_kp").perform(context))] * 14
         kd = [1.0] * 15 + [float(LaunchConfiguration("arm_kd").perform(context))] * 14
+        if LaunchConfiguration("output_mode").perform(context) == "arm_sdk":   # node defaults: kp 60 / kd 1.5, no gravity comp, hands off
+            return [Node(package="g1_arm_bridge", executable="g1_arm_bridge", output="screen", sigterm_timeout="15",
+                         parameters=[moveit_config.robot_description,
+                                     {"output_mode": "arm_sdk", "dry_run": LaunchConfiguration("dry_run").perform(context).lower() == "true",
+                                      "hand_state_source": hss, "hand_state_topic_left": "/lf/dex3/left/state", "hand_state_topic_right": "/lf/dex3/right/state"}])]
         return [Node(package="g1_arm_bridge", executable="g1_arm_bridge", output="screen",
                      parameters=[moveit_config.robot_description,
                                  {"hand_state_source": hss, "output_mode": LaunchConfiguration("output_mode").perform(context),

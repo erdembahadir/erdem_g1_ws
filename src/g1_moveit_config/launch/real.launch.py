@@ -1,0 +1,52 @@
+"""Laptop side for the real G1: robot_state_publisher + move_group + RViz + authenticated zenoh. NO bridge here: the arm bridge runs on the
+Orin (docker/run_bridge_armsdk.sh) and its FollowJointTrajectory servers, /joint_states and diagnostics arrive through zenoh.
+Run in `scripts/g1_shell.sh wifi`:   ros2 launch g1_moveit_config real.launch.py
+Only the two arm controllers exist (hands disabled). Planning velocity limits are the bridge's cap (0.5 rad/s).
+zenoh:=false is for tests against a local simulator bridge."""
+import itertools
+import os
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from moveit_configs_utils import MoveItConfigsBuilder
+from moveit_configs_utils.launch_utils import DeclareBooleanLaunchArg
+
+MAX_VEL = 0.5   # rad/s, = g1_arm_bridge max_joint_velocity
+
+
+def generate_launch_description():
+    cfg = MoveItConfigsBuilder("g1", package_name="g1_moveit_config").planning_pipelines(pipelines=["ompl"]).to_moveit_configs()
+    for name, lim in cfg.joint_limits["robot_description_planning"]["joint_limits"].items():
+        if "_hand_" not in name and lim.get("max_velocity", 0.0) > MAX_VEL:
+            lim["max_velocity"] = MAX_VEL
+    ctrl = cfg.trajectory_execution["moveit_simple_controller_manager"]
+    ctrl["controller_names"] = ["left_arm_controller", "right_arm_controller"]
+    for hand in ("left_hand_controller", "right_hand_controller"):
+        ctrl.pop(hand, None)
+    # hands are disabled in arm_sdk mode: they rest wherever they are (curled, thumb against the palm). Contacts INSIDE a hand cannot be
+    # changed by planning and would only make every start state invalid; hand-vs-body and hand-vs-arm checks stay.
+    extra = ""
+    for side in ("left", "right"):
+        links = [f"{side}_hand_palm_link"] + [f"{side}_hand_{f}_link" for f in ("thumb_0", "thumb_1", "thumb_2", "middle_0", "middle_1", "index_0", "index_1")]
+        extra += "".join(f'<disable_collisions link1="{a}" link2="{b}" reason="User"/>\n' for a, b in itertools.combinations(links, 2))
+    srdf = cfg.robot_description_semantic["robot_description_semantic"]
+    cfg.robot_description_semantic["robot_description_semantic"] = srdf.replace("</robot>", extra + "</robot>")
+    pkg = cfg.package_path
+    include = lambda f, **kw: IncludeLaunchDescription(PythonLaunchDescriptionSource(str(pkg / "launch" / f)), **kw)
+    return LaunchDescription([
+        DeclareBooleanLaunchArg("use_rviz", default_value=True),
+        DeclareLaunchArgument("zenoh", default_value="true", description="start scripts/run_zenoh_laptop.sh (authenticated link to the Orin)"),
+        ExecuteProcess(cmd=[os.path.join(os.environ.get("G1_WS", os.path.expanduser("~/erdem_g1_ws")), "scripts", "run_zenoh_laptop.sh")],
+                       output="screen", condition=IfCondition(LaunchConfiguration("zenoh"))),
+        include("static_virtual_joint_tfs.launch.py"),
+        include("rsp.launch.py"),
+        # execution duration monitoring off: the bridge may stretch a trajectory to respect its velocity cap
+        Node(package="moveit_ros_move_group", executable="move_group", output="screen",
+             parameters=[cfg.to_dict(), {"publish_robot_description_semantic": True,
+                                         "trajectory_execution.execution_duration_monitoring": False}]),
+        include("moveit_rviz.launch.py", condition=IfCondition(LaunchConfiguration("use_rviz"))),
+    ])

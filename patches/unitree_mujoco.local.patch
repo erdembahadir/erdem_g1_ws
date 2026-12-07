@@ -1,5 +1,5 @@
 diff --git a/simulate/config.yaml b/simulate/config.yaml
-index ba10638..5126e7c 100644
+index ba10638..737b28a 100644
 --- a/simulate/config.yaml
 +++ b/simulate/config.yaml
 @@ -1,7 +1,7 @@
@@ -13,7 +13,7 @@ index ba10638..5126e7c 100644
  interface: "lo" # Interface 
  # DDS IDL type: -1 auto, 0 unitree_go, 1 unitree_hg. Auto selects unitree_hg for as2.
  idl_type: -1
-@@ -13,4 +13,10 @@ joystick_bits: 16 # Some game controllers may only have 8-bit accuracy
+@@ -13,4 +13,11 @@ joystick_bits: 16 # Some game controllers may only have 8-bit accuracy
  
  print_scene_information: 1 # Print link, joint and sensors information of robot
  
@@ -25,6 +25,7 @@ index ba10638..5126e7c 100644
 +elastic_band_initial_length: 0.743   # band rest length [m]; with stiffness 200 and anchor z=3 the band carries ~85% of the weight at that height
 +log_foot_forces: 1                   # print band force and floor contact force every 2 s
 +enable_dex3: 1                      # model has 14 Dex3 hand actuators (g1_29dof_dex3.xml): simulate rt/dex3/{left,right}/cmd and rt/lf/dex3/*/state
++enable_arm_sdk_emulation: 0          # 1: emulate the onboard controller + rt/arm_sdk (or run_sim.sh -a 1); rt/lowcmd is then ignored
 diff --git a/simulate/src/dex3_bridge.h b/simulate/src/dex3_bridge.h
 new file mode 100644
 index 0000000..a377f18
@@ -339,7 +340,7 @@ index db38cb2..6cd8bcc 100755
      }
    }
 diff --git a/simulate/src/param.h b/simulate/src/param.h
-index f730e03..2d72bef 100644
+index f730e03..b44e9d0 100644
 --- a/simulate/src/param.h
 +++ b/simulate/src/param.h
 @@ -5,6 +5,8 @@
@@ -351,7 +352,7 @@ index f730e03..2d72bef 100644
  
  namespace param
  {
-@@ -61,6 +63,12 @@ inline struct SimulationConfig
+@@ -61,6 +63,13 @@ inline struct SimulationConfig
      int enable_elastic_band;
      int band_attached_link = 0;
  
@@ -360,11 +361,12 @@ index f730e03..2d72bef 100644
 +    double elastic_band_initial_length = std::numeric_limits<double>::quiet_NaN(); // rest length of the band at start [m] (default 0.0)
 +    int log_foot_forces = 0;                                                       // 1: print band force / floor contact force every 2 s
 +    int enable_dex3 = 0;                                                           // 1: model has 14 extra hand actuators, simulated over rt/dex3/*
++    int enable_arm_sdk_emulation = 0;                                              // 1: emulate Unitree's onboard controller + rt/arm_sdk (G1)
 +
      void load_from_yaml(const std::string &filename)
      {
          auto cfg = YAML::LoadFile(filename);
-@@ -80,6 +88,10 @@ inline struct SimulationConfig
+@@ -80,6 +89,11 @@ inline struct SimulationConfig
              joystick_bits = cfg["joystick_bits"].as<int>();
              print_scene_information = cfg["print_scene_information"].as<int>();
              enable_elastic_band = cfg["enable_elastic_band"].as<int>();
@@ -372,19 +374,21 @@ index f730e03..2d72bef 100644
 +            if (cfg["elastic_band_initial_length"]) elastic_band_initial_length = cfg["elastic_band_initial_length"].as<double>();
 +            if (cfg["log_foot_forces"]) log_foot_forces = cfg["log_foot_forces"].as<int>();
 +            if (cfg["enable_dex3"]) enable_dex3 = cfg["enable_dex3"].as<int>();
++            if (cfg["enable_arm_sdk_emulation"]) enable_arm_sdk_emulation = cfg["enable_arm_sdk_emulation"].as<int>();
          }
          catch(const std::exception& e)
          {
-@@ -103,6 +115,7 @@ inline po::variables_map helper(int argc, char** argv)
+@@ -103,6 +117,8 @@ inline po::variables_map helper(int argc, char** argv)
          ("robot,r", po::value<std::string>(&config.robot), "Robot type; -r go2")
          ("scene,s", po::value<std::filesystem::path>(&config.robot_scene), "Robot scene file; -s scene_terrain.xml")
          ("idl_type,t", po::value<int>(&config.idl_type), "DDS IDL type: -1 auto, 0 unitree_go, 1 unitree_hg")
++        ("arm_sdk,a", po::value<int>(&config.enable_arm_sdk_emulation), "(local patch) emulate the onboard controller and rt/arm_sdk: -a 1 on, -a 0 off")
 +        ("dex3,d", po::value<int>(&config.enable_dex3), "(local patch) simulate Dex3 hands over rt/dex3/*: -d 1 (needs a *_dex3.xml scene), -d 0 off")
      ;
  
      po::variables_map vm;
 diff --git a/simulate/src/unitree_sdk2_bridge.h b/simulate/src/unitree_sdk2_bridge.h
-index 7c13289..300e69b 100644
+index 7c13289..a1e9efe 100644
 --- a/simulate/src/unitree_sdk2_bridge.h
 +++ b/simulate/src/unitree_sdk2_bridge.h
 @@ -9,6 +9,7 @@
@@ -405,6 +409,79 @@ index 7c13289..300e69b 100644
          dim_motor_sensor_ = MOTOR_SENSOR_NUM * num_motor_;
      
          // Find sensor addresses by name
+@@ -176,6 +180,7 @@ public:
+         if(!mj_data_) return;
+         if(lowstate->joystick) { lowstate->joystick->update(); }
+         // lowcmd
++        if(!override_ctrl())
+         {
+             std::lock_guard<std::mutex> lock(lowcmd->mutex_);
+             for(int i(0); i<num_motor_; i++) {
+@@ -245,6 +250,8 @@ public:
+         }
+     }
+ 
++    virtual bool override_ctrl() { return false; }   // local patch: true = ctrl[] was written here, rt/lowcmd is ignored
++
+     std::unique_ptr<HighState_t> highstate;
+     std::unique_ptr<WirelessController_t> wireless_controller;
+     std::shared_ptr<LowCmd_t> lowcmd;
+@@ -273,6 +280,43 @@ public:
+         bmsstate->msg_.soc() = 100;
+ 
+         secondary_imustate = std::make_unique<IMUState_t>("rt/secondary_imu");
++
++        if (param::config.enable_arm_sdk_emulation == 1) {
++            arm_sdk_sub_ = std::make_shared<unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::LowCmd_>>("rt/arm_sdk");
++            arm_sdk_sub_->InitChannel([this](const void *msg) {
++                std::lock_guard<std::mutex> lock(arm_sdk_mutex_);
++                arm_sdk_msg_ = *static_cast<const unitree_hg::msg::dds_::LowCmd_ *>(msg);
++                arm_sdk_seen_ = true;
++            }, 1);
++            std::cout << "[arm_sdk emulation] ON: motors 0-28 held at the initial pose, 12-28 blended with rt/arm_sdk; rt/lowcmd ignored" << std::endl;
++        }
++    }
++
++    // local patch: emulation of Unitree's onboard controller. Legs hold the initial pose with an internal PD; motors 12-28 apply
++    // torque = (1 - w) * hold_initial + w * rt/arm_sdk, w = motor_cmd[29].q. No watchdog: the last message stays in effect.
++    bool override_ctrl() override
++    {
++        if (param::config.enable_arm_sdk_emulation != 1) return false;
++        const int n = std::min<int>(num_motor_, 29);
++        if (!hold_captured_ || mj_data_->time < last_time_) {   // first call, or the simulation was reset
++            if (mj_data_->time <= 0.0) return true;
++            for (int i = 0; i < n; ++i) hold_q_[i] = mj_data_->sensordata[i];
++            hold_captured_ = true;
++        }
++        last_time_ = mj_data_->time;
++        std::lock_guard<std::mutex> lock(arm_sdk_mutex_);
++        const double w = arm_sdk_seen_ ? std::clamp<double>(arm_sdk_msg_.motor_cmd()[29].q(), 0.0, 1.0) : 0.0;
++        for (int i = 0; i < n; ++i) {
++            const double q = mj_data_->sensordata[i], dq = mj_data_->sensordata[i + num_motor_];
++            const double kp = i < 12 ? 200.0 : (i < 15 ? 200.0 : 60.0), kd = i < 15 ? 5.0 : 1.5;
++            double tau = kp * (hold_q_[i] - q) - kd * dq;
++            if (i >= 12 && w > 0.0) {
++                const auto &m = arm_sdk_msg_.motor_cmd()[i];
++                tau = (1.0 - w) * tau + w * (m.tau() + m.kp() * (m.q() - q) + m.kd() * (m.dq() - dq));
++            }
++            mj_data_->ctrl[i] = tau;
++        }
++        return true;
+     }
+ 
+     void run() override
+@@ -320,4 +364,11 @@ public:
+     using IMUState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::IMUState_>;
+     std::unique_ptr<BmsState_t> bmsstate;
+     std::unique_ptr<IMUState_t> secondary_imustate;
++
++private:
++    std::shared_ptr<unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::LowCmd_>> arm_sdk_sub_;
++    unitree_hg::msg::dds_::LowCmd_ arm_sdk_msg_;
++    std::mutex arm_sdk_mutex_;
++    bool arm_sdk_seen_ = false, hold_captured_ = false;
++    double hold_q_[29] = {}, last_time_ = 0.0;
+ };
 diff --git a/unitree_robots/g1/g1_29dof_dex3.xml b/unitree_robots/g1/g1_29dof_dex3.xml
 new file mode 100644
 index 0000000..5dfcab8

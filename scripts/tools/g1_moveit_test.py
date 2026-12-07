@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Headless MoveIt 2 test for the G1 arms (mock hardware demo must be running: ros2 launch g1_moveit_config demo.launch.py use_rviz:=false).
+"""--arms-only: skip the hand parts and the pose-error pass limit becomes 60 mm (arm_sdk mode: no gravity compensation).
+Headless MoveIt 2 test for the G1 arms (mock hardware demo must be running: ros2 launch g1_moveit_config demo.launch.py use_rviz:=false).
 (i) /compute_ik per arm, (ii) plan+execute home -> ready -> home for both_arms, (iii) plan+execute Cartesian pose goals per arm."""
 import sys, time, copy
 import xml.etree.ElementTree as ET
@@ -103,6 +104,9 @@ class T(Node):
         c.position_constraints = [pc]; c.orientation_constraints = [oc]; return c
 
 
+ARMS_ONLY = "--arms-only" in sys.argv
+
+
 def main():
     rclpy.init(); t = T(); t.wait(); fails = 0
     cur = dict(zip(t.js.name, t.js.position))
@@ -143,32 +147,34 @@ def main():
     fails += not t.go("both_arms", t.joint_goal(ready["both_arms"]), "both_arms home -> ready")
     fails += not t.go("both_arms", t.joint_goal(home["both_arms"]), "both_arms ready -> home")
     print("== (iii) Cartesian pose goals (plan + execute), start from home")
+    LIM = 0.06 if ARMS_ONLY else 0.01
     for g in ("left_arm", "right_arm"):
         fails += not t.go(g, t.pose_goal(g, targets[g]), f"{g} pose goal")
         time.sleep(0.5); rclpy.spin_once(t, timeout_sec=0.2)
         now = dict(zip(t.js.name, t.js.position)); got = t.fk_pose(g, now).pose.position; want = targets[g].pose.position
         e = ((got.x-want.x)**2 + (got.y-want.y)**2 + (got.z-want.z)**2) ** 0.5
-        print(f"     achieved tip position error after execution: {e*1000:.2f} mm ({'PASS' if e < 0.01 else 'FAIL'})"); fails += not (e < 0.01)
-    print("== (iv) hand groups: open -> close -> open (plan + execute)")
-    hopen = {g: named_state(g, "open") for g in ("left_hand", "right_hand")}
-    hclose = {g: named_state(g, "close") for g in ("left_hand", "right_hand")}
-    for g in ("left_hand", "right_hand"):
-        fails += not t.go(g, t.joint_goal(hclose[g]), f"{g} open -> close")
-        time.sleep(0.4); rclpy.spin_once(t, timeout_sec=0.2)
-        now = dict(zip(t.js.name, t.js.position)); e = max(abs(now[j] - v) for j, v in hclose[g].items())
-        print(f"     max |joint error| vs close after execution: {e:.4f} rad ({'PASS' if e < 0.02 else 'FAIL'}; 0.02 rad: simulated Dex3 joint friction leaves ~0.01 rad, mock hardware is exact)"); fails += not (e < 0.02)
-        fails += not t.go(g, t.joint_goal(hopen[g]), f"{g} close -> open")
-    ts = []
-    for g in ("left_hand", "right_hand"):
-        for _ in range(5):
-            t0 = time.time(); ok = t.go(g, t.joint_goal(hclose[g]), g, execute=False, quiet=True); ts.append(time.time() - t0); fails += not ok
-    print(f"  hand plan-only wall time (10 runs): min {min(ts)*1000:.0f} ms  mean {sum(ts)/len(ts)*1000:.0f} ms  max {max(ts)*1000:.0f} ms")
-    print("== (v) state validity of named-state combinations (arms x hands, full self-collision check)")
-    full = dict(zip(t.js.name, t.js.position))
-    for an in ("home", "ready"):
-        for hn, hs in (("open", hopen), ("close", hclose)):
-            q = dict(full); q.update(home["both_arms"] if an == "home" else ready["both_arms"]); q.update(hs["left_hand"]); q.update(hs["right_hand"])
-            ok, cts = t.is_valid(q, "both_arms"); print(f"  [{'PASS' if ok else 'FAIL'}] arms {an} + hands {hn}: valid={ok} {cts[:3]}"); fails += not ok
+        print(f"     achieved tip position error after execution: {e*1000:.2f} mm ({'PASS' if e < LIM else 'FAIL'}, limit {LIM*1000:.0f} mm)"); fails += not (e < LIM)
+    if not ARMS_ONLY:
+        print("== (iv) hand groups: open -> close -> open (plan + execute)")
+        hopen = {g: named_state(g, "open") for g in ("left_hand", "right_hand")}
+        hclose = {g: named_state(g, "close") for g in ("left_hand", "right_hand")}
+        for g in ("left_hand", "right_hand"):
+            fails += not t.go(g, t.joint_goal(hclose[g]), f"{g} open -> close")
+            time.sleep(0.4); rclpy.spin_once(t, timeout_sec=0.2)
+            now = dict(zip(t.js.name, t.js.position)); e = max(abs(now[j] - v) for j, v in hclose[g].items())
+            print(f"     max |joint error| vs close after execution: {e:.4f} rad ({'PASS' if e < 0.02 else 'FAIL'}; 0.02 rad: simulated Dex3 joint friction leaves ~0.01 rad, mock hardware is exact)"); fails += not (e < 0.02)
+            fails += not t.go(g, t.joint_goal(hopen[g]), f"{g} close -> open")
+        ts = []
+        for g in ("left_hand", "right_hand"):
+            for _ in range(5):
+                t0 = time.time(); ok = t.go(g, t.joint_goal(hclose[g]), g, execute=False, quiet=True); ts.append(time.time() - t0); fails += not ok
+        print(f"  hand plan-only wall time (10 runs): min {min(ts)*1000:.0f} ms  mean {sum(ts)/len(ts)*1000:.0f} ms  max {max(ts)*1000:.0f} ms")
+        print("== (v) state validity of named-state combinations (arms x hands, full self-collision check)")
+        full = dict(zip(t.js.name, t.js.position))
+        for an in ("home", "ready"):
+            for hn, hs in (("open", hopen), ("close", hclose)):
+                q = dict(full); q.update(home["both_arms"] if an == "home" else ready["both_arms"]); q.update(hs["left_hand"]); q.update(hs["right_hand"])
+                ok, cts = t.is_valid(q, "both_arms"); print(f"  [{'PASS' if ok else 'FAIL'}] arms {an} + hands {hn}: valid={ok} {cts[:3]}"); fails += not ok
     print("== return to home")
     fails += not t.go("both_arms", t.joint_goal(home["both_arms"]), "both_arms -> home (end)")
     time.sleep(0.5)

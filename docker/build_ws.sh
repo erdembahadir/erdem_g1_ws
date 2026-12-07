@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run INSIDE the container:  /ws/docker/build_ws.sh
-# Imports only unitree_ros2 (public repo, exact commit from deps_orin.repos) and builds g1_arm_bridge + g1_description.
+# Imports only unitree_ros2 (public repo, exact commit from deps_orin.repos) and builds g1_arm_bridge + g1_description (+ unitree_api for scripts/tools/g1_motion_switcher.py).
 set -euo pipefail
 cd /ws
 set +u   # ROS setup files use unset variables
@@ -15,5 +15,5 @@ else
   echo "+ vcs import < docker/deps_orin.repos"
   vcs import < docker/deps_orin.repos
 fi
-echo "+ colcon build --symlink-install --packages-up-to g1_arm_bridge g1_description"
-colcon build --symlink-install --packages-up-to g1_arm_bridge g1_description
+echo "+ colcon build --symlink-install --packages-up-to g1_arm_bridge g1_description unitree_api"
+colcon build --symlink-install --packages-up-to g1_arm_bridge g1_description unitree_api
