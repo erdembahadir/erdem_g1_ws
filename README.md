@@ -202,6 +202,9 @@ Shared lab G1 EDU 29-DoF + Dex3. **Nothing in this phase may publish `/lowcmd`, 
 - **Deploy** from the laptop: `scripts/deploy_orin.sh` (dry run, shows the list) then `scripts/deploy_orin.sh --go`: rsync of `git ls-files` plus `docker/vendor/*.zip`, over the SSH master socket, into `~/erdem_g1_ws`, never `--delete`.
 - Sim tests of this phase: `scripts/tools/g1_none_mode_test.py` (output_mode none: `/joint_states` 100 Hz, 43 joints, no command topic, no action server), `g1_guard_test.py` and `g1_moveit_test.py` re-run in lowcmd mode: all pass (guard reaction 0.07 s after the foreign publisher, publisher removed after 0.32 s).
 
+### Zenoh authentication (mandatory for the robot link)
+usrpwd on both bridges. Secret: `.secrets/zenoh_auth` on the laptop (gitignored, 600), one line `user:password`; create once with `mkdir -m 700 -p .secrets && (umask 077; printf 'g1laptop:%s\n' "$(openssl rand -hex 24)" > .secrets/zenoh_auth)`. `deploy_orin.sh` sends it as an explicit extra file. The run scripts build the effective config at start (`scripts/lib/zenoh_auth.sh`) and keep the config dump out of the log (it would contain the password). usrpwd authenticates clients; it does **not** encrypt the link (TLS would). Never start `zenoh-bridge-ros2dds` on the robot with the plain `config/zenoh_orin.json5`.
+
 ### Runbook: live view of the real robot (verified 2026-12-07)
 Read-only. Run in this order.
 
@@ -211,7 +214,7 @@ Read-only. Run in this order.
 
     cd ~/erdem_g1_ws
     sudo ./docker/build.sh                              # only if docker/Dockerfile.orin or docker/vendor/ changed
-    sudo ./docker/run.sh                                # "already exists": sudo ./docker/stop.sh first
+    sudo ./docker/run.sh                                # starts the existing container, creates it if absent (after build.sh: sudo ./docker/stop.sh --rm first)
     sudo ./docker/exec.sh /ws/docker/build_ws.sh        # only after source changes or an image rebuild
     sudo ./docker/exec.sh
     # inside the container:
@@ -232,4 +235,4 @@ Read-only. Run in this order.
     ros2 topic hz /joint_states                         # ~100 Hz
     ros2 launch g1_description display.launch.py joint_state_publisher:=false
 
-**Stop**: laptop: Ctrl-C in RViz's terminal, `scripts/g1_stop_all.sh`. Orin: Ctrl-C in both container terminals, `exit`, then `sudo ./docker/stop.sh`.
+**Stop**: laptop: Ctrl-C in RViz's terminal, `scripts/g1_stop_all.sh`. Orin: Ctrl-C in both container terminals, `exit`, then `sudo ./docker/stop.sh` (stops only; `--rm` also removes it).

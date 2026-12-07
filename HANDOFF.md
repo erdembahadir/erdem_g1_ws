@@ -16,6 +16,9 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 ## OPEN - prerequisite of Phase 5c: authentication on the zenoh link
 Both bridges run with `auth: None` and `access_control` disabled, so anyone on the lab Wi-Fi can connect to `tcp/192.168.1.164:7447`. Today that exposes only `/joint_states`; once the `follow_joint_trajectory` action servers and `engage`/`release` services are live, any Wi-Fi client could send goals to the robot. **Do not enable any command path before** adding authentication on both bridges (usrpwd with credentials kept out of git, or TLS/mTLS) and testing that a client without credentials is rejected.
 
+## Containers on the Orin
+Our old `erdem_g1` container was removed by our own `docker/stop.sh` (it did `docker rm`; since 5c it only stops, `--rm` removes). The user removed our failed build containers (keen_sammet, wonderful_allen). The three other old containers belong to others: never touch them.
+
 ## Other open items
 - Allow-list entries `/g1_arm_bridge/diagnostics`, `engage`, `release` are placeholders: the bridge has no such topic or services; in `output_mode none` it has no action servers.
 - `zenoh_orin.json5` binds 192.168.1.164: the bind fails if DHCP changes the Orin's address.
