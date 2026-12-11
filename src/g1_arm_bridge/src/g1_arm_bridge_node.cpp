@@ -13,7 +13,7 @@
 //
 // output_mode lowcmd, lowcmd_profile real (default; robot suspended, in debug mode): same engage/release states. RAMP_IN ramps the gains
 // 0->1 at the pose captured at engage (legs + waist keep holding it). Normal release returns to that pose and then DAMPING (kp 0, small kd,
-// tau 0, all 29 motors, >= 0.5 s). Faults (stale /lowstate, foreign /lowcmd) and a second signal go to DAMPING at once. Starts only after
+// tau 0, all 29 motors, >= 0.5 s; kp and tau_ff ramp down over 1 s first). Faults (stale /lowstate, foreign /lowcmd) and a second signal go to DAMPING at once. Starts only after
 // /lowcmd has been SILENT for >= 1.5 s (message flow, own messages ignored; idle publisher endpoints do not matter, as in the lab's code);
 // any foreign message later means damping and exit. dry_run publishes /lowcmd_dryrun only and merely logs that it would have refused.
 // lowcmd_profile sim (set by sim.launch.py): the previous behaviour (publishes at once, holds).
@@ -408,14 +408,17 @@ class G1ArmBridge : public rclcpp::Node {
     }
     double t = (t_now - c.start).seconds();
     if (managed_) {   // advance the trajectory clock only as fast as the velocity cap allows: the path is kept, only slowed
-      double ds = std::min(dt, 2.0 * control_period_);
+      double ds = std::min(dt, control_period_);
       const double step = std::min(max_vel_ * ds, max_step_);
-      for (int it = 0; it < 3; ++it) {
+      // shrink ds until this cycle's move fits: proportionally first, then geometrically. Near the end of a path the sample is clamped to the
+      // last point, so a few proportional tries can all overshoot and the clock would stop for good.
+      constexpr int kTries = 24;
+      for (int it = 0; it < kTries; ++it) {
         c.traj.sample(c.traj_t + ds, qs_, dqs_);
         double d = 0.0;
         for (size_t k = 0; k < c.goal_idx.size(); ++k) d = std::max(d, std::fabs(std::clamp(qs_[k], lo_[c.goal_idx[k]], hi_[c.goal_idx[k]]) - cmd_[c.goal_idx[k]]));
         if (d <= step * 1.02) break;   // tolerance: a rounding excess must not freeze the clock (the per-joint limiter below still caps)
-        ds = it < 2 ? ds * step / d : 0.0;
+        ds = it == kTries - 1 ? 0.0 : (it == 0 ? ds * step / d : 0.7 * ds);   // 0: the command lags by more than a step, let it catch up
       }
       c.traj_t += ds;
       t = c.traj_t;
@@ -669,7 +672,7 @@ class G1ArmBridge : public rclcpp::Node {
     startRampOut(seconds);
   }
   void fault(const std::string &why) {
-    if (state_ == ArmState::RAMP_IN || state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || state_ == ArmState::LINK_LOST) rampOutNow(3.0, why);
+    if (state_ == ArmState::RAMP_IN || state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || state_ == ArmState::LINK_LOST || (real_lowcmd_ && state_ == ArmState::RAMP_OUT)) rampOutNow(3.0, why);
   }
   void release() {
     if (state_ == ArmState::RAMP_IN) { rampOutNow(2.0, "release during ramp-in"); return; }
@@ -706,13 +709,14 @@ class G1ArmBridge : public rclcpp::Node {
         break;
       case ArmState::RAMP_OUT:
         weight_ = std::max(0.0, weight_ - ramp_rate_ * dt);
-        if (weight_ <= 0.0) setState(ArmState::ZERO);
+        if (weight_ <= 0.0) setState(real_lowcmd_ ? ArmState::DAMPING : ArmState::ZERO);
         break;
       default:
         break;
     }
     // safety layer on the command stream, independent of the planner: velocity cap, max step, URDF limits
-    const double step = std::min(max_vel_ * std::min(dt, 2.0 * control_period_), max_step_);
+    // per joint and per cycle: never more than max_vel_ x the NOMINAL period (a late cycle does not buy a bigger step)
+    const double step = std::min(max_vel_ * std::min(dt, control_period_), max_step_);
     double remaining = 0.0;
     for (int i = firstManaged(); i < kNumBody; ++i) {
       const double goal = std::clamp(target_[i], lo_[i], hi_[i]);
@@ -721,7 +725,10 @@ class G1ArmBridge : public rclcpp::Node {
       max_cmd_step_ = std::max(max_cmd_step_, std::fabs(d));
       remaining = std::max(remaining, std::fabs(goal - cmd_[i]));
     }
-    if (state_ == ArmState::RETURNING && remaining < 1e-4) startRampOut(2.0);
+    if (state_ == ArmState::RETURNING && remaining < 1e-4) {
+      if (real_lowcmd_) { ramp_rate_ = std::max(weight_, 1e-3) / kReleaseRampSeconds; setState(ArmState::RAMP_OUT); }   // planned release only; faults damp at once
+      else startRampOut(2.0);
+    }
     const double gstep = gravity_ramp_rate_ * dt;
     gravity_comp_scale_ += std::clamp(gravity_scale_target_ - gravity_comp_scale_, -gstep, gstep);
     computeGravityTorque();
@@ -782,6 +789,7 @@ class G1ArmBridge : public rclcpp::Node {
   // ---------------------------------------------------------------- gravity compensation
   // Runtime change of default_goal_tolerance (next goal) and gravity_comp_scale (managed modes): ramped over kGravityRampSeconds, refused while a trajectory runs.
   static constexpr double kGravityRampSeconds = 2.0;
+  static constexpr double kReleaseRampSeconds = 1.0;   // lowcmd real: kp and tau_ff ramp to 0 after the return, then DAMPING
   rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter> &ps) {
     rcl_interfaces::msg::SetParametersResult res;
     res.successful = true;

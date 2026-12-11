@@ -14,6 +14,7 @@ ap.add_argument("--topic", default="/arm_sdk_dryrun")
 ap.add_argument("--csv")
 a = ap.parse_args()
 LOWCMD = "lowcmd" in a.topic
+JOINTS = ["waist_yaw", "waist_roll", "waist_pitch"] + [f"{s}_{j}" for s in ("L", "R") for j in ("sh_pitch", "sh_roll", "sh_yaw", "elbow", "wr_roll", "wr_pitch", "wr_yaw")]
 rclpy.init()
 n = rclpy.create_node("g1_armsdk_record")
 cmds, diags, counts, q = [], [], [], [None]
@@ -83,7 +84,7 @@ if cmds:
         w = [c[1] for c in r]
         up = next((c[0] - t0 for c in r if c[1] >= 0.999), None)
         down = next((c[0] for c in reversed(r) if c[1] >= 0.999), None)
-        zero = next((c[0] for c in r if down and c[0] > down and c[1] <= 0.0), None)
+        zero = next((c[0] for c in (damp if LOWCMD else r) if down and c[0] > down and (LOWCMD or c[1] <= 0.0)), None)
         step = max((max(abs(x - y) for x, y in zip(b[2], c[2])) for b, c in zip(r, r[1:])), default=0.0)
         vel, j = 0.0, 0
         for i in range(len(r)):   # velocity over >= 0.1 s windows
@@ -100,6 +101,8 @@ if cmds:
               f"max weight step {max((abs(y - x) for x, y in zip(w, w[1:])), default=0):.4f}")
         print(f"  |command - measured| [rad]: first message {e0:.4f}, max during first 3 s {ei:.4f}, max overall {e:.4f}")
         print(f"  command velocity: max {vel:.3f} rad/s (0.1 s windows), max step between messages {step:.5f} rad")
+        per = [max((abs(b[2][i] - x[2][i]) for x, b in zip(r, r[1:])), default=0.0) for i in range(17)]
+        print("  max step per joint [mrad]: " + " ".join(f"{name}={1000 * v:.3f}" for name, v in zip(JOINTS, per)))
         print(f"  legs (0-11) non-zero in any message: {any(c[4] for c in r)} (expected {LOWCMD})")
 if diags:
     print(f"diagnostics: {len(diags)} msgs, {len(diags) / max(diags[-1][0] - diags[0][0], 1e-6):.1f} Hz, foreign_messages {diags[-1][1]['foreign_messages']}")

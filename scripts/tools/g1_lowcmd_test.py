@@ -101,7 +101,7 @@ def send(names, points, wait=True):
     if not h.accepted or not wait:
         return h.accepted, None
     r = h.get_result_async(); rclpy.spin_until_future_complete(n, r, timeout_sec=30)
-    return True, r.result().result
+    return True, r.result().result if r.result() else None
 
 
 def velocity(r):   # command velocity of all 29 q (position-controlled samples only)
@@ -192,6 +192,11 @@ try:
     ok, res = send(LJ, [(0.0, q), (0.4, tgt)])
     v, dt = velocity(cmds), time.time() - t0
     check("velocity cap", ok and v <= 0.51 and dt > 1.5, f"(max {v:.3f} rad/s, {dt:.2f} s, '{res.error_string}')")
+    for k, dur in enumerate((0.37, 0.4, 0.43, 0.5, 0.71)):   # capped paths must reach their end at any phase of the control cycle
+        here = [js[j] for j in LJ]; there = list(here); there[3] += -0.3 if here[3] > 0 else 0.3
+        ok, res = send(LJ, [(0.0, here), (dur / 4, there)])
+        check(f"capped trajectory {k + 1} finishes", ok and res is not None and res.error_code == 0, f"('{res.error_string if res else 'no result in 30 s'}')")
+        spin(0.5)
     print("== single-joint script")
     r = start(["python3", f"{WS}/scripts/tools/g1_single_joint_move.py", "--yes"], "lc_single.log")
     wait_exit(r, 40)
@@ -218,11 +223,18 @@ try:
 
     print("== normal release")
     send(LJ, [(0.0, [js[j] for j in LJ]), (1.5, [js[j] + (0.3 if j == "left_shoulder_pitch_joint" else 0) for j in LJ])])
-    hist.clear(); cmds.clear(); t0 = time.time()
+    hist.clear(); cmds.clear(); spin(1.0); t0 = time.time()   # include moving messages in the per-cycle check
     call(release_c)
     check("released to IDLE", wait_state("IDLE", 20), f"after {time.time() - t0:.2f} s")
     spin(0.3)
     check("ends with damping: kp 0, kd 1, tau 0, 29 motors, >= 0.5 s", damping(cmds[-1]) and damp_span() >= 0.5, f"({damp_span():.2f} s)")
+    live = [c for c in cmds if not damping(c)]
+    step = max(max(abs(a - b) for a, b in zip(x[2], y[2])) for x, y in zip(live, live[1:]))
+    check("per joint per message step <= 0.001 rad", 0.0005 < step <= 0.001001, f"(max {step:.6f})")
+    full = max(c[3][15][0] for c in cmds)
+    ramp = [c for c in cmds if 0.0 < c[3][15][0] < full - 1e-3]
+    check("kp ramps down over ~1 s before damping", ramp and 0.85 <= ramp[-1][0] - ramp[0][0] <= 1.3 and max(a[3][15][0] - b[3][15][0] for a, b in zip(ramp, ramp[1:])) < 0.2 * full,
+          f"({(ramp[-1][0] - ramp[0][0]) if ramp else 0:.2f} s)")
     check("returned to the engage pose before damping", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51)
     k = len(cmds); spin(1.0)
     check("publishing stopped after damping", len(cmds) == k)
