@@ -13,8 +13,23 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 ## State left behind
 - Orin `~/erdem_g1_ws`: deployed from 52ebd55 (later commits are docs only, see `.deployed_commit`). Image `erdem_g1:jazzy` includes the zenoh bridge; workspace built. Build containers there cannot reach github.com:443, hence `docker/vendor/` (do not change the Orin's Docker networking).
 
-## OPEN - prerequisite of Phase 5c: authentication on the zenoh link
-Both bridges run with `auth: None` and `access_control` disabled, so anyone on the lab Wi-Fi can connect to `tcp/192.168.1.164:7447`. Today that exposes only `/joint_states`; once the `follow_joint_trajectory` action servers and `engage`/`release` services are live, any Wi-Fi client could send goals to the robot. **Do not enable any command path before** adding authentication on both bridges (usrpwd with credentials kept out of git, or TLS/mTLS) and testing that a client without credentials is rejected.
+## Phase 5c (branch wip/5c-armsdk): Part A done, Part B (real dry run) pending
+Zenoh usrpwd auth done (loopback-tested: no / wrong credentials rejected; link not encrypted). Path B (lowcmd real profile) and path A (arm_sdk) implemented and sim-tested (README "Phase 5c"). Nothing has run on the real robot; deployed but the Orin workspace is not rebuilt yet.
+
+### Open before any LIVE run (path B)
+1. **E-stop against our stream is unverified.** In debug mode our bridge writes /lowcmd at 500 Hz; whether the remote's L2+B still damps then is unknown. Confirm with the lab; have a person at the power switch.
+2. **An SSH / Wi-Fi drop does not stop the bridge** (`docker exec` does not forward the hangup): it keeps holding. Recovery: new shell -> `ros2 service call /g1_arm_bridge/release std_srvs/srv/Trigger`.
+3. **Ask the lab how they return the robot to normal mode** (remote sequence or reboot): their code never calls SelectMode, so our `restore` (SelectMode "ai") has never been confirmed on this robot.
+4. ReleaseMode has no precondition in the SDK client or examples; follow the docs: suspended and damping / zero torque.
+5. No gravity compensation at kp 40: sim sag ~0.07 rad, pose-goal tip error 61-64 mm.
+
+### 5d sequence (draft; final after the dry-run analysis)
+Roles: A holds the remote and the power switch, B types. Robot suspended, damping (L2+B), area clear.
+1. Orin: observer-free container; `g1_motion_switcher.py check`; then `release --robot-supported`. LED / mode per docs; tool shows /lowcmd 0 messages/s (and publisher count, open item 3).
+2. zenoh on the Orin; `run_bridge_lowcmd.sh live`: must log "startup check passed". Recorder in another shell: `--topic /lowcmd`.
+3. Engage (gains ramp 3 s; robot must not move). 4. `g1_single_joint_move.py --joint left_elbow_joint --deg 3`. 5. `--deg 5` on a joint of the other arm; shoulder_roll `--stay` if needed for planning.
+6. RViz named states (home, ready), then one pose goal. 7. Release (returns, damps), Ctrl-C, `g1_motion_switcher.py restore` (robot -> zero torque). Hands later, separately.
+Abort at any surprise: Ctrl-C twice; L2+B / power.
 
 ## Containers on the Orin
 Our old `erdem_g1` container was removed by our own `docker/stop.sh` (it did `docker rm`; since 5c it only stops, `--rm` removes). The user removed our failed build containers (keen_sammet, wonderful_allen). The three other old containers belong to others: never touch them.
