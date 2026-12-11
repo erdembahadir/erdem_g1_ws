@@ -123,7 +123,7 @@ def engage_ok(label):
 
 
 def damping(c):
-    return all(k == 0.0 and abs(d - 1.0) < 1e-6 and t == 0.0 and mode == 1 for k, d, t, mode in c[3])
+    return all(k == 0.0 and abs(d - (8.0 if i >= 15 else 1.0)) < 1e-6 and t == 0.0 and mode == 1 for i, (k, d, t, mode) in enumerate(c[3]))   # arms kd 8, legs+waist 1
 
 
 def damp_span():
@@ -227,7 +227,7 @@ try:
     call(release_c)
     check("released to IDLE", wait_state("IDLE", 20), f"after {time.time() - t0:.2f} s")
     spin(0.3)
-    check("ends with damping: kp 0, kd 1, tau 0, 29 motors, >= 0.5 s", damping(cmds[-1]) and damp_span() >= 0.5, f"({damp_span():.2f} s)")
+    check("ends with damping: kp 0, kd 8 arms / 1 legs+waist, tau 0, 29 motors, >= 0.5 s", damping(cmds[-1]) and damp_span() >= 0.5, f"({damp_span():.2f} s)")
     live = [c for c in cmds if not damping(c)]
     step = max(max(abs(a - b) for a, b in zip(x[2], y[2])) for x, y in zip(live, live[1:]))
     check("per joint per message step <= 0.001 rad", 0.0005 < step <= 0.001001, f"(max {step:.6f})")

@@ -124,7 +124,7 @@ def engage_ok(label):
 
 
 def damping(c):
-    return all(k == 0.0 and abs(d - 1.0) < 1e-6 and t == 0.0 and mode == 1 for k, d, t, mode in c[3])
+    return all(k == 0.0 and abs(d - (8.0 if i >= 15 else 1.0)) < 1e-6 and t == 0.0 and mode == 1 for i, (k, d, t, mode) in enumerate(c[3]))   # arms kd 8, legs+waist 1
 
 
 def damp_span():
@@ -210,7 +210,7 @@ try:
     check("released to IDLE", wait_state("IDLE", 20))
     spin(0.3)
     d = [c for c in cmds if damping(c)]
-    check("damping: kp 0, kd 1, tau 0, mode 1, all 29 motors, >= 0.5 s, last message", d and damping(cmds[-1]) and d[-1][0] - d[0][0] >= 0.5, f"({len(d)} msgs, {damp_span():.2f} s)")
+    check("damping: kp 0, kd 8 arms / 1 legs+waist, tau 0, mode 1, all 29 motors, >= 0.5 s, last message", d and damping(cmds[-1]) and d[-1][0] - d[0][0] >= 0.5, f"({len(d)} msgs, {damp_span():.2f} s)")
     check("damping carries mode_machine and q = measured", {c[4] for c in d} == {meas["mm"]} and max(abs(a - b) for a, b in zip(d[-1][2], meas["q"])) < 0.05)
     check("returned to the engage pose first, <= 0.5 rad/s", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51
           and max(abs(a - b) for a, b in zip([c for c in cmds if not damping(c)][-1][2], q_engage)) < 0.02)

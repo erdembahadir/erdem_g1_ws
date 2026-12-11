@@ -38,6 +38,11 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 5. **Gravity compensation (decided 2026-12-11: yes, staged).** Arm joints only (the robot hangs by the torso: the pelvis-fixed model is wrong for the waist, PD holds it), model = the Dex3 URDF. `run_bridge_lowcmd.sh` starts it at `gravity_comp_scale` 0.0 = off; change at runtime on the Orin (ramped 2 s, refused during a trajectory). Without it pose goals miss by 35-49 mm in sim; with it (arms only) 1.0-4.5 mm, 0.4-1.1 deg. Never run on the real robot.
 6. At the real resting pose (bag) the right thumb touches the hip: MoveIt rejects the start state until the shoulders are rolled out (README operator sheet, step 1).
 
+### Tracking-error abort
+- Any arm joint more than `tracking_error_limit` (0.25 rad = about 10 Nm at kp 40; 0.0 = off) from its command for 0.2 s while ACTIVE or RETURNING: state TRACKING_ABORT, trajectory aborted, that arm (and any moving one) holds its measured pose, goals rejected until `engage`, or `release`. Not in dry run.
+- 0.25 because the modelled sag with compensation off reaches 0.22 rad with the arm outstretched (0.18 within `--ready` +-0.5). With gravity comp 1.0 consistent: `ros2 param set /g1_arm_bridge tracking_error_limit 0.15`.
+- Damping `kd` (decided 2026-12-11): arm joints 8.0, legs and waist 1.0, default of `run_bridge_lowcmd.sh` (dry and live; logged at startup). `unitree_rl_gym` damps with kp 0, kd 8. At kd 1 a raised arm (up to ~9 Nm at the shoulder) would drop fast.
+
 ### Next lab day
 Roles: A holds the remote and the power switch, B types.
 
@@ -51,7 +56,7 @@ Roles: A holds the remote and the power switch, B types.
 1. Orin: `g1_motion_switcher.py check`, then `release --robot-supported`. LED / mode per docs; the tool shows /lowcmd 0 messages/s.
 2. `run_zenoh_orin.sh`; `run_bridge_lowcmd.sh live`: must log "startup check passed". Recorder: `g1_armsdk_record.py --topic /lowcmd --csv /ws/bags/estop.csv`. Another shell: `ros2 bag record -o /ws/bags/<date>_estop /lowstate /lowcmd /g1_arm_bridge/diagnostics`.
 3. Laptop: `real.launch.py`. Engage (gains ramp 3 s; robot must not move).
-4. **E-stop check, nothing commanded to move.** A gently deflects a forearm and lets go: it springs back (our hold). A presses L2+B. Note LED, whether arms / legs go soft, and push the forearm again:
+4. **E-stop check, nothing commanded to move.** A gently deflects a forearm (a few cm: under 0.25 rad, or the bridge takes the pushed pose as its new target, TRACKING_ABORT) and lets go: it springs back (our hold). A presses L2+B. Note LED, whether arms / legs go soft, and push the forearm again:
    - springs back = our /lowcmd is still obeyed: L2+B is NOT a stop. Do not move until the lab agrees on the stop method.
    - viscous or limp = the remote overrides. Note whether it stays so while we keep publishing (wait 10 s).
    End with **Ctrl-C twice** (damping at once). Do not use `release` here: it moves back to the engage pose. Write the result into this file; then restart from step 1.

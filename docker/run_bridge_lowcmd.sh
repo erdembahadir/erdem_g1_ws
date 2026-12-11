@@ -9,6 +9,8 @@
 # Hands disabled. Gravity compensation: ARM joints only (the robot hangs by the torso, so the pelvis-fixed model is wrong for the waist, which
 # PD holds), model = the Dex3 URDF, and it starts at scale 0.0 = OFF. While holding still, in another shell of the container:
 #   ros2 param set /g1_arm_bridge gravity_comp_scale 0.5      (ramped over 2 s; compare first with scripts/tools/g1_gravity_check_real.py)
+# Damping (kp 0): arm joints kd 8.0 (a raised arm drops slowly), legs and waist kd 1.0. An arm joint > 0.25 rad off its command for 0.2 s:
+# TRACKING_ABORT (hold, until ~/engage or ~/release).
 # Ctrl-C: return to the engage pose, then damping, then exit. Ctrl-C twice: damping at once. Do NOT close the terminal or kill -9: the motors
 # keep the last command they received.
 # Extra arguments are appended to --ros-args. G1_WS_DIR (default /ws) and G1_SKIP_ENV=1 exist for tests on the laptop.
@@ -29,7 +31,8 @@ import sys, yaml
 yaml.safe_dump({"/**": {"ros__parameters": {"robot_description": open(sys.argv[1]).read(), "output_mode": "lowcmd", "lowcmd_profile": "real",
                                             "dry_run": sys.argv[3] == "true", "auto_engage": False, "hands_enabled": False,
                                             "hand_state_source": "topic", "gravity_comp": True, "gravity_comp_scale": 0.0,
-                                            "gravity_comp_waist": False, "gravity_model_description": ""}}}, open(sys.argv[2], "w"))
+                                            "gravity_comp_waist": False, "gravity_model_description": "",
+                                            "damping_kd": 1.0, "arm_damping_kd": 8.0, "tracking_error_limit": 0.25, "tracking_error_time": 0.2}}}, open(sys.argv[2], "w"))
 PY
 BIN="$(ros2 pkg prefix g1_arm_bridge)/lib/g1_arm_bridge/g1_arm_bridge"
 CMD=("$BIN" --ros-args --params-file "$PARAMS" "$@")

@@ -19,6 +19,7 @@
 // lowcmd_profile sim (set by sim.launch.py): the previous behaviour (publishes at once, holds).
 //
 // Link-loss watchdog (arm_sdk and real lowcmd, parameter require_heartbeat, default true): the operator side publishes ~/heartbeat at 10 Hz.
+// Arm joint |command - measured| > tracking_error_limit for tracking_error_time (ACTIVE or RETURNING) -> TRACKING_ABORT, same hold and exits.
 // engage needs a fresh one. In ACTIVE, none for heartbeat_timeout (1 s) -> LINK_LOST: goals aborted, the joints of an aborted trajectory hold
 // the pose measured at that moment (an arm without one keeps its command, so it does not move), new goals rejected. Stays there until the heartbeat is back AND ~/engage is called (-> ACTIVE), or ~/release (-> RETURNING).
 #include <algorithm>
@@ -60,9 +61,9 @@ namespace {
 uint8_t dex3Mode(int id, bool timeout = false) {
   return static_cast<uint8_t>((id & 0x0F) | ((0x01 & 0x07) << 4) | ((timeout ? 1 : 0) << 7));
 }
-enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING, LINK_LOST };
+enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING, LINK_LOST, TRACKING_ABORT };
 const char *stateName(ArmState s) {
-  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING", "LINK_LOST"};
+  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING", "LINK_LOST", "TRACKING_ABORT"};
   return n[static_cast<int>(s)];
 }
 constexpr int kFirstArmSdkMotor = 12;   // arm_sdk drives waist (12-14) + arms (15-28)
@@ -128,6 +129,10 @@ class G1ArmBridge : public rclcpp::Node {
     auto_engage_ = declare_parameter<bool>("auto_engage", false);
     hands_enabled_ = declare_parameter<bool>("hands_enabled", !managed_);
     damping_kd_ = std::clamp(declare_parameter<double>("damping_kd", 1.0), 0.1, 5.0);
+    arm_damping_kd_ = std::clamp(declare_parameter<double>("arm_damping_kd", damping_kd_), 0.1, 8.0);   // arm joints in DAMPING (Unitree's own deploy code damps with kd 8)
+    tracking_limit_ = declare_parameter<double>("tracking_error_limit", 0.25);   // rad, 0 = off. Modelled sag without gravity comp reaches 0.22
+    if (tracking_limit_ != 0.0) tracking_limit_ = std::clamp(tracking_limit_, 0.05, 0.6);
+    tracking_time_ = std::clamp(declare_parameter<double>("tracking_error_time", 0.2), 0.05, 1.0);
     damping_time_ = std::max(0.5, declare_parameter<double>("damping_time", 1.0));
     const double sdk_kp = declare_parameter<double>("arm_sdk_kp", 60.0), sdk_kd = declare_parameter<double>("arm_sdk_kd", 1.5);
     max_vel_ = std::clamp(declare_parameter<double>("max_joint_velocity", 0.5), 0.01, 0.5);
@@ -212,8 +217,8 @@ class G1ArmBridge : public rclcpp::Node {
     } else {
       watchCommandTopics();
       RCLCPP_INFO(get_logger(), "%s: listening %.1f s before creating the command publishers", arm_sdk_ ? "arm_sdk guard (message flow)" : "single-publisher guard", guard_startup_wait_);
-      if (real_lowcmd_) RCLCPP_INFO(get_logger(), "lowcmd REAL profile%s: legs/waist hold + arms, max %.2f rad/s, damping kd %.1f for %.1f s on release/fault, hands %s, waiting for ~/engage",
-                                    dry_run_ ? " (DRY RUN: /lowcmd is never published)" : "", max_vel_, damping_kd_, damping_time_, hands_enabled_ ? "ENABLED" : "disabled");
+      if (real_lowcmd_) RCLCPP_INFO(get_logger(), "lowcmd REAL profile%s: legs/waist hold + arms, max %.2f rad/s, damping kd arms %.1f / legs+waist %.1f for %.1f s on release/fault, tracking abort %.2f rad / %.2f s (0 = off), hands %s, waiting for ~/engage",
+                                    dry_run_ ? " (DRY RUN: /lowcmd is never published)" : "", max_vel_, arm_damping_kd_, damping_kd_, damping_time_, tracking_limit_, tracking_time_, hands_enabled_ ? "ENABLED" : "disabled");
       if (real_lowcmd_) RCLCPP_INFO(get_logger(), "startup needs %.1f s without any foreign /lowcmd message (after 1 s for discovery)", lowcmd_silence_);
       else if (!arm_sdk_ && !guard_enabled_) RCLCPP_WARN(get_logger(), "single_publisher_guard is OFF: only live foreign /lowcmd traffic is still refused");
       guard_timer_ = create_wall_timer(50ms, [this] { guardTick(); });
@@ -632,8 +637,33 @@ class G1ArmBridge : public rclcpp::Node {
     abortGoals("operator heartbeat lost");
     setState(ArmState::LINK_LOST);
   }
+  bool holding() const { return state_ == ArmState::LINK_LOST || state_ == ArmState::TRACKING_ABORT; }
+  // Obstruction / runaway check: an arm joint further than tracking_limit_ from its command for tracking_time_. Not in dry run (nothing follows).
+  bool trackingExceeded(double dt, int &joint) {
+    joint = -1;
+    const bool watch = tracking_limit_ > 0.0 && !dry_run_ && (state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING);
+    for (int i = kFirstArmMotor; i < kNumBody; ++i) {
+      over_[i] = watch && std::fabs(cmd_[i] - q_[i]) > tracking_limit_ ? over_[i] + dt : 0.0;
+      if (over_[i] >= tracking_time_ && joint < 0) joint = i;
+    }
+    return joint >= 0;
+  }
+  void trackingAbort(int joint) {
+    const double err = cmd_[joint] - q_[joint];
+    RCLCPP_ERROR(get_logger(), "TRACKING ABORT: %s is %.3f rad from its command (limit %.2f for %.2f s): trajectory aborted, holding the measured pose, goals rejected. Check the arm, then ~/engage or ~/release",
+                 kBodyNames[joint], err, tracking_limit_, tracking_time_);
+    for (int i = kFirstArmMotor; i < kNumBody; ++i) target_[i] = cmd_[i];
+    for (const auto &c : controllers_)
+      if (c->goal)
+        for (int i : c->goal_idx)
+          if (isBodyArm(i)) target_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
+    const int first = joint < kFirstArmMotor + 7 ? kFirstArmMotor : kFirstArmMotor + 7;   // the whole arm of the joint that tripped
+    for (int i = first; i < first + 7; ++i) target_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
+    abortGoals("tracking error on " + std::string(kBodyNames[joint]));
+    setState(ArmState::TRACKING_ABORT);
+  }
   bool engage(std::string &msg) {
-    const bool resume = state_ == ArmState::LINK_LOST;
+    const bool resume = holding();
     if (!activated_ || (state_ != ArmState::IDLE && !resume)) msg = std::string("not ready: state ") + stateName(state_) + (activated_ ? "" : ", publisher not created yet");
     else if ((now() - last_lowstate_).seconds() > lowstate_timeout_) msg = "/lowstate is stale";
     else if (foreignRecently() && !(real_lowcmd_ && dry_run_)) msg = "foreign command messages on " + foreign_topic_;
@@ -642,7 +672,7 @@ class G1ArmBridge : public rclcpp::Node {
     else if (resume) {   // gains are already full and the engage pose is kept for ~/release
       release_requested_ = quick_requested_ = false;
       setState(ArmState::ACTIVE);
-      msg = "re-engaged after link loss";
+      msg = "re-engaged, holding the current command";
       return true;
     }
     else {
@@ -672,12 +702,12 @@ class G1ArmBridge : public rclcpp::Node {
     startRampOut(seconds);
   }
   void fault(const std::string &why) {
-    if (state_ == ArmState::RAMP_IN || state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || state_ == ArmState::LINK_LOST || (real_lowcmd_ && state_ == ArmState::RAMP_OUT)) rampOutNow(3.0, why);
+    if (state_ == ArmState::RAMP_IN || state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || holding() || (real_lowcmd_ && state_ == ArmState::RAMP_OUT)) rampOutNow(3.0, why);
   }
   void release() {
     if (state_ == ArmState::RAMP_IN) { rampOutNow(2.0, "release during ramp-in"); return; }
-    if ((state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || state_ == ArmState::LINK_LOST) && (now() - last_lowstate_).seconds() > lowstate_timeout_) { fault("release with stale /lowstate: no return move"); return; }
-    if (state_ != ArmState::ACTIVE && state_ != ArmState::LINK_LOST) return;
+    if ((state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || holding()) && (now() - last_lowstate_).seconds() > lowstate_timeout_) { fault("release with stale /lowstate: no return move"); return; }
+    if (state_ != ArmState::ACTIVE && !holding()) return;
     abortGoals("release");
     for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = engage_q_[i];
     setState(ArmState::RETURNING);
@@ -694,6 +724,7 @@ class G1ArmBridge : public rclcpp::Node {
       return;   // nothing is published while released
     }
     if ((t_now - last_lowstate_).seconds() > lowstate_timeout_) fault("/lowstate stale");
+    if (int joint; trackingExceeded(dt, joint)) trackingAbort(joint);
     switch (state_) {
       case ArmState::RAMP_IN:
         weight_ = std::min(1.0, weight_ + dt / 3.0);
@@ -706,6 +737,9 @@ class G1ArmBridge : public rclcpp::Node {
       case ArmState::LINK_LOST:
         RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "LINK LOST: holding. %s", heartbeatFresh() ? "Heartbeat is back: call ~/engage to continue, or ~/release"
                               : "No operator heartbeat. Local stop: docker/release_bridge.sh");
+        break;
+      case ArmState::TRACKING_ABORT:
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "TRACKING ABORT: holding. Check the arm, then ~/engage to continue, or ~/release");
         break;
       case ArmState::RAMP_OUT:
         weight_ = std::max(0.0, weight_ - ramp_rate_ * dt);
@@ -742,7 +776,8 @@ class G1ArmBridge : public rclcpp::Node {
       for (int i = 0; i < kNumBody; ++i) {
         cmd.q[i] = damp ? q_[i] : cmd_[i];
         cmd.kp[i] = damp ? 0.0 : weight_ * kp_[i];
-        cmd.kd[i] = damp ? damping_kd_ : damping_kd_ + weight_ * (kd_[i] - damping_kd_);
+        const double dk = isBodyArm(i) ? arm_damping_kd_ : damping_kd_;
+        cmd.kd[i] = damp ? dk : dk + weight_ * (kd_[i] - dk);
         cmd.tau[i] = damp ? 0.0 : weight_ * tau_ff_[i];
       }
       out_->publish(cmd);
@@ -793,18 +828,27 @@ class G1ArmBridge : public rclcpp::Node {
   rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter> &ps) {
     rcl_interfaces::msg::SetParametersResult res;
     res.successful = true;
-    double target = gravity_scale_target_, tolerance = default_goal_tol_;
+    double target = gravity_scale_target_, tolerance = default_goal_tol_, limit = tracking_limit_;
     for (const auto &p : ps) {
       if (p.get_name() == "gravity_comp" || p.get_name() == "gravity_comp_waist") res.reason = p.get_name() + " cannot change at runtime";
       else if (p.get_name() == "default_goal_tolerance") {
         if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.01 && p.as_double() <= 0.2)) res.reason = "default_goal_tolerance must be a double in [0.01, 0.2] rad";
         else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the tolerance while holding still"; tolerance = p.as_double(); }
       }
+      else if (p.get_name() == "tracking_error_limit") {
+        const bool ok = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE && (p.as_double() == 0.0 || (p.as_double() >= 0.05 && p.as_double() <= 0.6));
+        if (!ok) res.reason = "tracking_error_limit must be a double, 0.0 (off) or in [0.05, 0.6] rad";
+        else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the limit while holding still"; limit = p.as_double(); }
+      }
       else if (p.get_name() != "gravity_comp_scale") continue;
       else if (!gravity_comp_) res.reason = "gravity_comp is false: restart the bridge with it enabled";
       else if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.0 && p.as_double() <= 1.0)) res.reason = "gravity_comp_scale must be a double in [0.0, 1.0] (write 1.0, not 1)";
       else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the scale while holding still"; target = p.as_double(); }
       if (!res.reason.empty()) { res.successful = false; return res; }
+    }
+    if (limit != tracking_limit_) {
+      RCLCPP_WARN(get_logger(), "tracking_error_limit %.3f -> %.3f rad", tracking_limit_, limit);
+      tracking_limit_ = limit;
     }
     if (tolerance != default_goal_tol_) {
       RCLCPP_WARN(get_logger(), "default_goal_tolerance %.3f -> %.3f rad", default_goal_tol_, tolerance);
@@ -952,7 +996,8 @@ class G1ArmBridge : public rclcpp::Node {
   double heartbeat_timeout_{1.0};
   std::chrono::steady_clock::time_point last_heartbeat_{};
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr heartbeat_sub_;
-  double damping_kd_{1.0}, damping_time_{1.0}, lowcmd_silence_{1.5};
+  double damping_kd_{1.0}, damping_time_{1.0}, lowcmd_silence_{1.5}, arm_damping_kd_{1.0}, tracking_limit_{0.25}, tracking_time_{0.2};
+  std::array<double, kNumBody> over_{};
   LowCmdOutput *lc_out_{nullptr};
   bool arm_sdk_{false}, dry_run_{false}, auto_engage_{false}, auto_engaged_{false}, hands_enabled_{true}, release_requested_{false}, quick_requested_{false};
   ArmState state_{ArmState::WAIT_STATE};

@@ -123,7 +123,7 @@ def engage_ok(label):
 
 
 def damping(c):
-    return all(k == 0.0 and abs(d - 1.0) < 1e-6 and t == 0.0 and mode == 1 for k, d, t, mode in c[3])
+    return all(k == 0.0 and abs(d - (8.0 if i >= 15 else 1.0)) < 1e-6 and t == 0.0 and mode == 1 for i, (k, d, t, mode) in enumerate(c[3]))   # arms kd 8, legs+waist 1
 
 
 def damp_span():

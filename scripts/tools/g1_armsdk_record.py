@@ -25,7 +25,8 @@ def on_cmd(m, info):
     # source timestamp from the writer: independent of this process's scheduling
     cmds.append((info["source_timestamp"] * 1e-9, m.motor_cmd[15].kp / 40.0 if LOWCMD else m.motor_cmd[29].q, [m.motor_cmd[i].q for i in range(12, 29)], list(q[0]) if q[0] else None,
                  any(m.motor_cmd[i].kp or m.motor_cmd[i].q or m.motor_cmd[i].tau for i in range(12)),
-                 LOWCMD and all(c.kp == 0.0 and c.tau == 0.0 for c in list(m.motor_cmd)[:29])))
+                 LOWCMD and all(c.kp == 0.0 and c.tau == 0.0 for c in list(m.motor_cmd)[:29]),
+                 [m.motor_cmd[i].kd for i in range(29)] if LOWCMD else None))
 
 
 n.create_subscription(LowCmd, a.topic, on_cmd, be)
@@ -79,6 +80,8 @@ if cmds:
         damp = [c for c in r if c[5]]
         if damp:
             print(f"  damping (kp 0, tau 0, 29 motors): {len(damp)} msgs, {damp[-1][0] - damp[0][0]:.2f} s, last message is damping: {r[-1][5]}")
+            kd = damp[-1][6]
+            print(f"  damping kd: legs {min(kd[:12]):.1f}-{max(kd[:12]):.1f}, waist {min(kd[12:15]):.1f}-{max(kd[12:15]):.1f}, arms {min(kd[15:29]):.1f}-{max(kd[15:29]):.1f}")
         r = [c for c in r if not c[5]] or r
         t0 = r[0][0]
         w = [c[1] for c in r]

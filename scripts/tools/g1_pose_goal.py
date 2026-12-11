@@ -276,7 +276,7 @@ class Tool:
         if cancelled:
             raise Rejected("cancelled by the operator; the bridge holds the arm. Check the robot before the next command")
         if self.diag.get("state") != "ACTIVE":
-            raise Rejected(f"motion aborted, bridge state {self.diag.get('state')} (LINK_LOST: restore the link, check the robot, call ~/engage)")
+            raise Rejected(f"motion aborted, bridge state {self.diag.get('state')} (LINK_LOST: restore the link; TRACKING_ABORT: check what the arm hit. Then ~/engage)")
         if code != MoveItErrorCodes.SUCCESS:
             raise Rejected(f"execution failed: {CODES.get(code, code)}")
 
