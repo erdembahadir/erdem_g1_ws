@@ -20,6 +20,8 @@
 //
 // Link-loss watchdog (arm_sdk and real lowcmd, parameter require_heartbeat, default true): the operator side publishes ~/heartbeat at 10 Hz.
 // Arm joint |command - measured| > tracking_error_limit for tracking_error_time (ACTIVE or RETURNING) -> TRACKING_ABORT, same hold and exits.
+// REMOTE E-STOP (every output mode with command publishers): L2+B in /lowstate.wireless_remote on 2 consecutive samples -> damping (kp 0, tau 0,
+// kd arm_damping_kd on the arms, damping_kd elsewhere) for damping_time, STOPPED latched, nothing else published until the bridge is restarted.
 // engage needs a fresh one. In ACTIVE, none for heartbeat_timeout (1 s) -> LINK_LOST: goals aborted, the joints of an aborted trajectory hold
 // the pose measured at that moment (an arm without one keeps its command, so it does not move), new goals rejected. Stays there until the heartbeat is back AND ~/engage is called (-> ACTIVE), or ~/release (-> RETURNING).
 #include <algorithm>
@@ -61,9 +63,9 @@ namespace {
 uint8_t dex3Mode(int id, bool timeout = false) {
   return static_cast<uint8_t>((id & 0x0F) | ((0x01 & 0x07) << 4) | ((timeout ? 1 : 0) << 7));
 }
-enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING, LINK_LOST, TRACKING_ABORT };
+enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING, LINK_LOST, TRACKING_ABORT, STOPPED };
 const char *stateName(ArmState s) {
-  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING", "LINK_LOST", "TRACKING_ABORT"};
+  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING", "LINK_LOST", "TRACKING_ABORT", "STOPPED"};
   return n[static_cast<int>(s)];
 }
 constexpr int kFirstArmSdkMotor = 12;   // arm_sdk drives waist (12-14) + arms (15-28)
@@ -129,7 +131,7 @@ class G1ArmBridge : public rclcpp::Node {
     auto_engage_ = declare_parameter<bool>("auto_engage", false);
     hands_enabled_ = declare_parameter<bool>("hands_enabled", !managed_);
     damping_kd_ = std::clamp(declare_parameter<double>("damping_kd", 1.0), 0.1, 5.0);
-    arm_damping_kd_ = std::clamp(declare_parameter<double>("arm_damping_kd", damping_kd_), 0.1, 8.0);   // arm joints in DAMPING (Unitree's own deploy code damps with kd 8)
+    arm_damping_kd_ = std::clamp(declare_parameter<double>("arm_damping_kd", 8.0), 0.1, 8.0);   // arm joints in DAMPING (Unitree's own deploy code damps with kd 8)
     tracking_limit_ = declare_parameter<double>("tracking_error_limit", 0.25);   // rad, 0 = off. Modelled sag without gravity comp reaches 0.22
     if (tracking_limit_ != 0.0) tracking_limit_ = std::clamp(tracking_limit_, 0.05, 0.6);
     tracking_time_ = std::clamp(declare_parameter<double>("tracking_error_time", 0.2), 0.05, 1.0);
@@ -202,7 +204,7 @@ class G1ArmBridge : public rclcpp::Node {
         param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) { return onSetParameters(ps); });
         using Trigger = std_srvs::srv::Trigger;
         engage_srv_ = create_service<Trigger>("~/engage", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { r->success = engage(r->message); });
-        release_srv_ = create_service<Trigger>("~/release", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { release(); r->success = true; r->message = std::string("state ") + stateName(state_); });
+        release_srv_ = create_service<Trigger>("~/release", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { release(); r->success = !stopped_; r->message = std::string("state ") + stateName(state_) + (stopped_ ? ": remote e-stop, already damped, nothing to release" : ""); });
       }
       control_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / control_rate), [this] { controlTick(); });
       if (hands_enabled_) hand_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / hand_rate), [this] { handTick(); });
@@ -227,6 +229,7 @@ class G1ArmBridge : public rclcpp::Node {
 
   // Called from main for every SIGINT/SIGTERM/SIGHUP. Returns true when the process may exit.
   bool shutdownStep(int signals) {
+    if (stopped_) return !stopWindowOpen();   // finish the damping messages, then exit: no return move, nothing else
     if (!managed_ || state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE) return true;
     if (signals == 1 && !release_requested_) { release_requested_ = true; RCLCPP_WARN(get_logger(), "signal: releasing (send it again to ramp out at once)"); release(); }
     if (signals >= 2 && !quick_requested_) { quick_requested_ = true; rampOutNow(2.0, "second signal"); }
@@ -283,7 +286,42 @@ class G1ArmBridge : public rclcpp::Node {
   }
 
   // ---------------------------------------------------------------- inputs
+  // Remote key layout: unitree_sdk2 example/g1/low_level/gamepad.hpp l.35-38 (head[2], then the 16-bit button field) and l.14-29 (bit order):
+  // byte 2 bit 5 = L2, byte 3 bit 1 = B. An all-zero or interrupted stream never counts.
+  void checkRemote(const unitree_hg::msg::LowState &m) {
+    const auto &r = m.wireless_remote;
+    if (have_state_ && (now() - last_lowstate_).seconds() > lowstate_timeout_) estop_samples_ = 0;   // stale gap: start over
+    remote_seen_ = std::any_of(r.begin(), r.end(), [](uint8_t b) { return b != 0; });
+    estop_samples_ = (r[2] & 0x20) && (r[3] & 0x02) ? estop_samples_ + 1 : 0;
+    if (estop_samples_ >= 2 && !stopped_ && !none_mode_) remoteStop();
+  }
+  void remoteStop() {
+    stopped_ = true;
+    stop_time_ = std::chrono::steady_clock::now();
+    // arm_sdk on a robot we are not commanding: publish nothing (the onboard controller handles L2+B there)
+    stop_publishes_ = !arm_sdk_ || (state_ != ArmState::IDLE && state_ != ArmState::WAIT_STATE);
+    abortGoals("remote e-stop (L2+B)");
+    weight_ = 0.0;
+    setState(ArmState::STOPPED);
+    publishStopDamping();
+    RCLCPP_FATAL(get_logger(), "REMOTE E-STOP (L2+B): %s. STOPPED is latched: nothing else is published; restart the bridge to continue.",
+                 stop_publishes_ && activated_ ? "DAMPING all commanded motors" : "nothing was being commanded");
+  }
+  void publishStopDamping() {
+    if (!stop_publishes_ || !activated_ || guard_tripped_) return;
+    BodyCommand cmd;
+    cmd.mode_machine = mode_machine_;
+    for (int i = 0; i < kNumBody; ++i) {
+      cmd.q[i] = q_[i];
+      cmd.kd[i] = isBodyArm(i) ? arm_damping_kd_ : damping_kd_;
+    }
+    if (arm_sdk_) sdk_out_->publish(cmd, 1.0);
+    else out_->publish(cmd);
+  }
+  bool stopWindowOpen() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_time_).count() < damping_time_; }
+
   void onLowState(const unitree_hg::msg::LowState &m) {
+    checkRemote(m);   // before the new stamp: it looks at the gap to the previous sample
     for (int i = 0; i < kNumBody; ++i) {
       q_[i] = m.motor_state[i].q;
       dq_[i] = m.motor_state[i].dq;
@@ -297,7 +335,7 @@ class G1ArmBridge : public rclcpp::Node {
       for (int i = 0; i < kNumBody; ++i) hold_q_[i] = q_[i];  // legs + waist hold this
       for (int i = kFirstArmMotor; i < kNumBody; ++i) target_[i] = q_[i];
       last_tick_ = now();
-      if (managed_) state_ = ArmState::IDLE;
+      if (managed_ && !stopped_) state_ = ArmState::IDLE;
       RCLCPP_INFO(get_logger(), "first /lowstate received (mode_machine=%d): legs/waist hold captured, arms hold their current position", mode_machine_);
       sensor_msgs::msg::JointState hq;
       hq.header.stamp = now();
@@ -321,6 +359,7 @@ class G1ArmBridge : public rclcpp::Node {
   // ---------------------------------------------------------------- action handling
   rclcpp_action::GoalResponse onGoal(Controller &c, const FJT::Goal &g) {
     const auto &jt = g.trajectory;
+    if (stopped_) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, STOPPED by the remote e-stop", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
     if (!have_state_ || !activated_ || guard_tripped_) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, no /lowstate yet or publishers not active", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
     if (managed_ && state_ == ArmState::ACTIVE && !heartbeatFresh()) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, operator heartbeat missing", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
     if (managed_ && state_ != ArmState::ACTIVE) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, state %s (call ~/engage first)", c.name.c_str(), stateName(state_)); return rclcpp_action::GoalResponse::REJECT; }
@@ -664,7 +703,8 @@ class G1ArmBridge : public rclcpp::Node {
   }
   bool engage(std::string &msg) {
     const bool resume = holding();
-    if (!activated_ || (state_ != ArmState::IDLE && !resume)) msg = std::string("not ready: state ") + stateName(state_) + (activated_ ? "" : ", publisher not created yet");
+    if (stopped_) msg = "STOPPED by the remote e-stop: restart the bridge";
+    else if (!activated_ || (state_ != ArmState::IDLE && !resume)) msg = std::string("not ready: state ") + stateName(state_) + (activated_ ? "" : ", publisher not created yet");
     else if ((now() - last_lowstate_).seconds() > lowstate_timeout_) msg = "/lowstate is stale";
     else if (foreignRecently() && !(real_lowcmd_ && dry_run_)) msg = "foreign command messages on " + foreign_topic_;
     else if (trip_exit_) msg = "guard tripped";
@@ -694,7 +734,7 @@ class G1ArmBridge : public rclcpp::Node {
     setState(ArmState::RAMP_OUT);
   }
   void rampOutNow(double seconds, const std::string &why) {
-    if (state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE || state_ == ArmState::ZERO || state_ == ArmState::DAMPING) return;
+    if (stopped_ || state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE || state_ == ArmState::ZERO || state_ == ArmState::DAMPING) return;
     abortGoals(why);
     for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = cmd_[i];   // hold
     if (real_lowcmd_) RCLCPP_WARN(get_logger(), "DAMPING now: %s", why.c_str());
@@ -806,6 +846,7 @@ class G1ArmBridge : public rclcpp::Node {
     kv("active_controllers", active);
     kv("foreign_messages", std::to_string(foreign_msgs_));
     kv("heartbeat_age_s", std::to_string(heartbeatAge()));
+    kv("remote_data", remote_seen_ ? "true" : "false");   // false: wireless_remote is all zeros, the e-stop cannot see the remote
     kv("gravity_comp_scale", std::to_string(gravity_comp_ ? gravity_comp_scale_ : 0.0));
     kv("lowstate_age_s", std::to_string(have_state_ ? (now() - last_lowstate_).seconds() : -1.0));
     kv("max_cmd_step_rad", std::to_string(max_cmd_step_));
@@ -896,6 +937,11 @@ class G1ArmBridge : public rclcpp::Node {
 
   // ---------------------------------------------------------------- timers
   void controlTick() {
+    if (stopped_) {
+      if (stopWindowOpen()) publishStopDamping();
+      else RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "STOPPED by the remote e-stop. Restart the bridge to continue.");
+      return;
+    }
     if (managed_) { managedTick(); return; }
     if (!have_state_) return;  // never publish before the first lowstate
     if (!activated_ || guard_tripped_) return;   // guard not passed yet / tripped: no state machine, no publishing
@@ -927,7 +973,7 @@ class G1ArmBridge : public rclcpp::Node {
   }
 
   void handTick() {
-    if (!have_state_ || !activated_ || guard_tripped_) return;
+    if (!have_state_ || !activated_ || guard_tripped_ || stopped_) return;
     for (int side = 0; side < 2; ++side) {
       if (hand_state_source_ == "topic" && !hand_state_seen_[side]) continue;  // do not command a hand whose state is unknown
       const int base = side == 0 ? kLeftHand : kRightHand;
@@ -998,6 +1044,9 @@ class G1ArmBridge : public rclcpp::Node {
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr heartbeat_sub_;
   double damping_kd_{1.0}, damping_time_{1.0}, lowcmd_silence_{1.5}, arm_damping_kd_{1.0}, tracking_limit_{0.25}, tracking_time_{0.2};
   std::array<double, kNumBody> over_{};
+  bool stopped_{false}, stop_publishes_{false}, remote_seen_{false};
+  int estop_samples_{0};
+  std::chrono::steady_clock::time_point stop_time_{};
   LowCmdOutput *lc_out_{nullptr};
   bool arm_sdk_{false}, dry_run_{false}, auto_engage_{false}, auto_engaged_{false}, hands_enabled_{true}, release_requested_{false}, quick_requested_{false};
   ArmState state_{ArmState::WAIT_STATE};

@@ -8,5 +8,6 @@ set -uo pipefail
 OUT="$(timeout 10 ros2 service call /g1_arm_bridge/release std_srvs/srv/Trigger 2>&1)"
 case "$OUT" in
   *"success=True"*) echo "release accepted: ${OUT##*message=}" ;;
+  *STOPPED*) echo "bridge is STOPPED (remote e-stop): already damped, nothing to release" ;;
   *) echo "RELEASE FAILED (is the bridge running?). Use Ctrl-C in its terminal or the power switch." >&2; echo "$OUT" >&2; exit 1 ;;
 esac
