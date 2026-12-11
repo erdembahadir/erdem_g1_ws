@@ -4,7 +4,7 @@
 // Jackal zenoh router at 192.168.1.110:7447: this bridge never connects to it (no connect endpoints, scouting off).
 // Allow-list: the bridge refuses to have both `allow` and `deny`; with `allow` an interface type that is empty or absent means NOTHING of that
 // type is routed. So /lowstate, /lowcmd, /arm_sdk, /arm_sdk_dryrun, /dex3/*, /lf/*, /api/*, /rosout, ... are all denied by omission.
-// NOTE: /g1_arm_bridge/diagnostics and the engage/release services are allow-listed ahead of time; the bridge does not provide them yet.
+// The only thing routed from the laptop to DDS besides services and action goals is /g1_arm_bridge/heartbeat (link-loss watchdog).
 {
   mode: "router",
   plugins: {
@@ -12,7 +12,7 @@
       domain: 0,
       allow: {
         publishers: ["/joint_states", "/g1_arm_bridge/diagnostics"],
-        subscribers: [],
+        subscribers: ["/g1_arm_bridge/heartbeat"],
         service_servers: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release"],
         service_clients: [],
         action_servers: [

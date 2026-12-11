@@ -152,6 +152,7 @@ jsn = []
 n.create_subscription(JointState, "/joint_states", lambda m: jsn.append((time.time(), len(m.name))), 100)
 PROFILE_KP = [60, 60, 60, 100, 40, 40, 60, 60, 60, 100, 40, 40, 60, 40, 40] + [40] * 14
 try:
+    start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat.log")   # the bridge needs it to engage
     assert n.count_publishers("/lowcmd") == 0 and n.count_publishers("/lowstate") == 0, "something else is running on this domain"
     b = bridge("rp_bridge.log")
     t_play = time.time()

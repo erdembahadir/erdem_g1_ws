@@ -2,7 +2,8 @@
 Orin (docker/run_bridge_armsdk.sh) and its FollowJointTrajectory servers, /joint_states and diagnostics arrive through zenoh.
 Run in `scripts/g1_shell.sh wifi`:   ros2 launch g1_moveit_config real.launch.py
 Only the two arm controllers exist (hands disabled). Planning velocity limits are the bridge's cap (0.5 rad/s).
-zenoh:=false is for tests against a local simulator bridge."""
+zenoh:=false is for tests against a local simulator bridge.
+Also starts scripts/tools/g1_heartbeat.py: closing this launch (or the link) makes the bridge hold, see the bridge's link-loss watchdog."""
 import itertools
 import os
 
@@ -42,6 +43,7 @@ def generate_launch_description():
         DeclareLaunchArgument("zenoh", default_value="true", description="start scripts/run_zenoh_laptop.sh (authenticated link to the Orin)"),
         ExecuteProcess(cmd=[os.path.join(os.environ.get("G1_WS", os.path.expanduser("~/erdem_g1_ws")), "scripts", "run_zenoh_laptop.sh")],
                        output="screen", condition=IfCondition(LaunchConfiguration("zenoh"))),
+        ExecuteProcess(cmd=["python3", os.path.join(os.environ.get("G1_WS", os.path.expanduser("~/erdem_g1_ws")), "scripts", "tools", "g1_heartbeat.py")], output="screen"),
         include("static_virtual_joint_tfs.launch.py"),
         include("rsp.launch.py"),
         # execution duration monitoring off: the bridge may stretch a trajectory to respect its velocity cap

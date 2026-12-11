@@ -143,6 +143,7 @@ from unitree_hg.msg import HandCmd
 dry_cmds = []
 n.create_subscription(LowCmd, "/lowcmd_dryrun", lambda m: dry_cmds.append(m), QoSProfile(depth=2000, reliability=ReliabilityPolicy.BEST_EFFORT))
 try:
+    start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat.log")   # the bridge needs it to engage
     print("== startup while another source is writing /lowcmd")
     fp = n.create_publisher(LowCmd, "/lowcmd", 1)
     tm = n.create_timer(0.01, lambda: fp.publish(LowCmd()))

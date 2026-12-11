@@ -121,6 +121,7 @@ def engage_ok(label):
 
 
 try:
+    start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat.log")   # the bridge needs it to engage
     print("== bridge start, no engage")
     b = bridge("bridge1.log")
     check("bridge reaches IDLE", wait_state("IDLE"))

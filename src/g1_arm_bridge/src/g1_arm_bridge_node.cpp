@@ -17,6 +17,10 @@
 // /lowcmd has been SILENT for >= 1.5 s (message flow, own messages ignored; idle publisher endpoints do not matter, as in the lab's code);
 // any foreign message later means damping and exit. dry_run publishes /lowcmd_dryrun only and merely logs that it would have refused.
 // lowcmd_profile sim (set by sim.launch.py): the previous behaviour (publishes at once, holds).
+//
+// Link-loss watchdog (arm_sdk and real lowcmd, parameter require_heartbeat, default true): the operator side publishes ~/heartbeat at 10 Hz.
+// engage needs a fresh one. In ACTIVE, none for heartbeat_timeout (1 s) -> LINK_LOST: goals aborted, the arms hold the pose measured at that
+// moment, new goals rejected. Stays there until the heartbeat is back AND ~/engage is called (-> ACTIVE), or ~/release (-> RETURNING).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -37,6 +41,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
+#include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/float64.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "unitree_hg/msg/hand_cmd.hpp"
@@ -55,9 +60,9 @@ namespace {
 uint8_t dex3Mode(int id, bool timeout = false) {
   return static_cast<uint8_t>((id & 0x0F) | ((0x01 & 0x07) << 4) | ((timeout ? 1 : 0) << 7));
 }
-enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING };
+enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING, LINK_LOST };
 const char *stateName(ArmState s) {
-  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING"};
+  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING", "LINK_LOST"};
   return n[static_cast<int>(s)];
 }
 constexpr int kFirstArmSdkMotor = 12;   // arm_sdk drives waist (12-14) + arms (15-28)
@@ -126,6 +131,8 @@ class G1ArmBridge : public rclcpp::Node {
     const double sdk_kp = declare_parameter<double>("arm_sdk_kp", 60.0), sdk_kd = declare_parameter<double>("arm_sdk_kd", 1.5);
     max_vel_ = std::clamp(declare_parameter<double>("max_joint_velocity", 0.5), 0.01, 0.5);
     max_step_ = std::clamp(declare_parameter<double>("max_joint_step", 0.002), 1e-4, 0.002);
+    require_heartbeat_ = declare_parameter<bool>("require_heartbeat", true) && managed_;
+    heartbeat_timeout_ = std::clamp(declare_parameter<double>("heartbeat_timeout", 1.0), 0.2, 1.0);
     if (arm_sdk_)
       for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) { kp_[i] = sdk_kp; kd_[i] = sdk_kd; }
     control_period_ = 1.0 / control_rate;
@@ -178,6 +185,13 @@ class G1ArmBridge : public rclcpp::Node {
       }
       diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("~/diagnostics", 10);
       diag_timer_ = create_wall_timer(20ms, [this] { diagnosticsTick(); });
+      if (require_heartbeat_) {
+        heartbeat_sub_ = create_subscription<std_msgs::msg::Empty>("~/heartbeat", rclcpp::QoS(1).best_effort(),
+            [this](std_msgs::msg::Empty::SharedPtr) { last_heartbeat_ = std::chrono::steady_clock::now(); heartbeat_seen_ = true; });
+        RCLCPP_INFO(get_logger(), "link watchdog: ~/engage needs ~/heartbeat; none for %.1f s while ACTIVE holds the arms until it returns and ~/engage is called", heartbeat_timeout_);
+      } else if (managed_) {
+        RCLCPP_WARN(get_logger(), "link watchdog is OFF (require_heartbeat false)");
+      }
       if (managed_) {
         using Trigger = std_srvs::srv::Trigger;
         engage_srv_ = create_service<Trigger>("~/engage", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { r->success = engage(r->message); });
@@ -300,6 +314,7 @@ class G1ArmBridge : public rclcpp::Node {
   rclcpp_action::GoalResponse onGoal(Controller &c, const FJT::Goal &g) {
     const auto &jt = g.trajectory;
     if (!have_state_ || !activated_ || guard_tripped_) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, no /lowstate yet or publishers not active", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
+    if (managed_ && state_ == ArmState::ACTIVE && !heartbeatFresh()) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, operator heartbeat missing", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
     if (managed_ && state_ != ArmState::ACTIVE) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, state %s (call ~/engage first)", c.name.c_str(), stateName(state_)); return rclcpp_action::GoalResponse::REJECT; }
     if (jt.points.empty()) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, empty trajectory", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
     std::vector<int> idx;
@@ -597,11 +612,28 @@ class G1ArmBridge : public rclcpp::Node {
       if (c->goal) finish(*c, FJT::Result::INVALID_GOAL, "aborted: " + why, false);
     for (auto &v : target_dq_) v = 0.0;
   }
+  double heartbeatAge() const { return heartbeat_seen_ ? std::chrono::duration<double>(std::chrono::steady_clock::now() - last_heartbeat_).count() : -1.0; }
+  bool heartbeatFresh() const { return !require_heartbeat_ || (heartbeat_seen_ && heartbeatAge() <= heartbeat_timeout_); }
+  // arms only: legs and waist keep their hold reference (their measured pose includes the sag under load)
+  void linkLost() {
+    RCLCPP_ERROR(get_logger(), "LINK LOST: no operator heartbeat for %.2f s: trajectory aborted, holding the measured pose, goals rejected", heartbeatAge());
+    abortGoals("operator heartbeat lost");
+    for (int i = kFirstArmMotor; i < kNumBody; ++i) target_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
+    setState(ArmState::LINK_LOST);
+  }
   bool engage(std::string &msg) {
-    if (!activated_ || state_ != ArmState::IDLE) msg = std::string("not ready: state ") + stateName(state_) + (activated_ ? "" : ", publisher not created yet");
+    const bool resume = state_ == ArmState::LINK_LOST;
+    if (!activated_ || (state_ != ArmState::IDLE && !resume)) msg = std::string("not ready: state ") + stateName(state_) + (activated_ ? "" : ", publisher not created yet");
     else if ((now() - last_lowstate_).seconds() > lowstate_timeout_) msg = "/lowstate is stale";
     else if (foreignRecently() && !(real_lowcmd_ && dry_run_)) msg = "foreign command messages on " + foreign_topic_;
     else if (trip_exit_) msg = "guard tripped";
+    else if (!heartbeatFresh()) msg = "no operator heartbeat on ~/heartbeat";
+    else if (resume) {   // gains are already full and the engage pose is kept for ~/release
+      release_requested_ = quick_requested_ = false;
+      setState(ArmState::ACTIVE);
+      msg = "re-engaged after link loss";
+      return true;
+    }
     else {
       for (int i = firstManaged(); i < kNumBody; ++i) engage_q_[i] = target_[i] = cmd_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
       weight_ = 0.0;
@@ -629,12 +661,12 @@ class G1ArmBridge : public rclcpp::Node {
     startRampOut(seconds);
   }
   void fault(const std::string &why) {
-    if (state_ == ArmState::RAMP_IN || state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING) rampOutNow(3.0, why);
+    if (state_ == ArmState::RAMP_IN || state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || state_ == ArmState::LINK_LOST) rampOutNow(3.0, why);
   }
   void release() {
     if (state_ == ArmState::RAMP_IN) { rampOutNow(2.0, "release during ramp-in"); return; }
-    if ((state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING) && (now() - last_lowstate_).seconds() > lowstate_timeout_) { fault("release with stale /lowstate: no return move"); return; }
-    if (state_ != ArmState::ACTIVE) return;
+    if ((state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || state_ == ArmState::LINK_LOST) && (now() - last_lowstate_).seconds() > lowstate_timeout_) { fault("release with stale /lowstate: no return move"); return; }
+    if (state_ != ArmState::ACTIVE && state_ != ArmState::LINK_LOST) return;
     abortGoals("release");
     for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = engage_q_[i];
     setState(ArmState::RETURNING);
@@ -657,7 +689,12 @@ class G1ArmBridge : public rclcpp::Node {
         if (weight_ >= 1.0) setState(ArmState::ACTIVE);
         break;
       case ArmState::ACTIVE:
-        for (auto &c : controllers_) updateController(*c, t_now, dt);
+        if (!heartbeatFresh()) linkLost();
+        else for (auto &c : controllers_) updateController(*c, t_now, dt);
+        break;
+      case ArmState::LINK_LOST:
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "LINK LOST: holding. %s", heartbeatFresh() ? "Heartbeat is back: call ~/engage to continue, or ~/release"
+                              : "No operator heartbeat. Local stop: docker/release_bridge.sh");
         break;
       case ArmState::RAMP_OUT:
         weight_ = std::max(0.0, weight_ - ramp_rate_ * dt);
@@ -715,6 +752,7 @@ class G1ArmBridge : public rclcpp::Node {
     for (const auto &c : controllers_) if (c->goal) active += (active.empty() ? "" : ",") + c->name;
     kv("active_controllers", active);
     kv("foreign_messages", std::to_string(foreign_msgs_));
+    kv("heartbeat_age_s", std::to_string(heartbeatAge()));
     kv("lowstate_age_s", std::to_string(have_state_ ? (now() - last_lowstate_).seconds() : -1.0));
     kv("max_cmd_step_rad", std::to_string(max_cmd_step_));
     double worst = 0.0;
@@ -859,6 +897,10 @@ class G1ArmBridge : public rclcpp::Node {
 
   // ---------------------------------------------------------------- data
   bool real_lowcmd_{false}, managed_{false}, trip_exit_{false};
+  bool require_heartbeat_{false}, heartbeat_seen_{false};
+  double heartbeat_timeout_{1.0};
+  std::chrono::steady_clock::time_point last_heartbeat_{};
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr heartbeat_sub_;
   double damping_kd_{1.0}, damping_time_{1.0}, lowcmd_silence_{1.5};
   LowCmdOutput *lc_out_{nullptr};
   bool arm_sdk_{false}, dry_run_{false}, auto_engage_{false}, auto_engaged_{false}, hands_enabled_{true}, release_requested_{false}, quick_requested_{false};

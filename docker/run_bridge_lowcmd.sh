@@ -2,8 +2,11 @@
 # Run INSIDE the container: g1_arm_bridge, output_mode lowcmd, REAL profile (path B: robot SUSPENDED, in debug mode). The mode argument is
 # REQUIRED, there is no default:
 #   /ws/docker/run_bridge_lowcmd.sh dry    publishes /lowcmd_dryrun only; starts even though the onboard controller owns /lowcmd (and says so)
-#   /ws/docker/run_bridge_lowcmd.sh live   publishes /lowcmd: THE ROBOT MOVES. Refuses while another /lowcmd publisher exists. Asks first.
-# Nothing is published until `ros2 service call /g1_arm_bridge/engage std_srvs/srv/Trigger`. Hands disabled, gravity compensation off.
+#   /ws/docker/run_bridge_lowcmd.sh live   publishes /lowcmd: THE ROBOT MOVES. Asks first. Starts only after /lowcmd has been SILENT for 1.5 s
+#                                          (message flow; idle publisher endpoints are ignored); a later foreign message means damping + exit.
+# Nothing is published until `ros2 service call /g1_arm_bridge/engage std_srvs/srv/Trigger`, which needs the operator heartbeat (started by
+# real.launch.py). Heartbeat lost for 1 s: holds until it returns and engage is called again. Local stop: /ws/docker/release_bridge.sh
+# Hands disabled, gravity compensation off.
 # Ctrl-C: return to the engage pose, then damping, then exit. Ctrl-C twice: damping at once. Do NOT close the terminal or kill -9: the motors
 # keep the last command they received.
 # Extra arguments are appended to --ros-args. G1_WS_DIR (default /ws) and G1_SKIP_ENV=1 exist for tests on the laptop.
@@ -11,7 +14,7 @@ set -uo pipefail
 case "${1:-}" in dry) DRY=true ;; live) DRY=false ;; *) echo "usage: $0 dry|live" >&2; exit 2 ;; esac
 shift
 if [ "$DRY" = false ]; then
-  echo "LIVE: /lowcmd will command ALL body motors. The robot must be SUSPENDED, in debug mode, people clear, remote in hand (L2+B = damping)."
+  echo "LIVE: /lowcmd will command ALL body motors. The robot must be SUSPENDED, in debug mode, people clear, remote in hand, a person at the power switch (L2+B against our stream is NOT verified)."
   read -r -p "Type 'live' to continue: " a; [ "$a" = live ] || { echo "aborted"; exit 1; }
 fi
 WSD="${G1_WS_DIR:-/ws}"

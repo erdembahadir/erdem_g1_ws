@@ -9,7 +9,7 @@
     ros2dds: {
       domain: 0,
       allow: {
-        publishers: [],
+        publishers: ["/g1_arm_bridge/heartbeat"],
         subscribers: ["/joint_states", "/g1_arm_bridge/diagnostics"],
         service_servers: [],
         service_clients: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release"],
