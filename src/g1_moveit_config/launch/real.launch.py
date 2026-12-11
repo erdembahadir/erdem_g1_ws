@@ -17,6 +17,7 @@ from moveit_configs_utils import MoveItConfigsBuilder
 from moveit_configs_utils.launch_utils import DeclareBooleanLaunchArg
 
 MAX_VEL = 0.5   # rad/s, = g1_arm_bridge max_joint_velocity
+SCALING = 0.1   # default MoveIt velocity AND acceleration scaling on the real robot (sim launches keep joint_limits.yaml: 0.5)
 
 
 def generate_launch_description():
@@ -24,6 +25,8 @@ def generate_launch_description():
     for name, lim in cfg.joint_limits["robot_description_planning"]["joint_limits"].items():
         if "_hand_" not in name and lim.get("max_velocity", 0.0) > MAX_VEL:
             lim["max_velocity"] = MAX_VEL
+    cfg.joint_limits["robot_description_planning"]["default_velocity_scaling_factor"] = SCALING
+    cfg.joint_limits["robot_description_planning"]["default_acceleration_scaling_factor"] = SCALING
     ctrl = cfg.trajectory_execution["moveit_simple_controller_manager"]
     ctrl["controller_names"] = ["left_arm_controller", "right_arm_controller"]
     for hand in ("left_hand_controller", "right_hand_controller"):
@@ -50,5 +53,7 @@ def generate_launch_description():
         Node(package="moveit_ros_move_group", executable="move_group", output="screen",
              parameters=[cfg.to_dict(), {"publish_robot_description_semantic": True,
                                          "trajectory_execution.execution_duration_monitoring": False}]),
-        include("moveit_rviz.launch.py", condition=IfCondition(LaunchConfiguration("use_rviz"))),
+        Node(package="rviz2", executable="rviz2", output="log", arguments=["-d", str(pkg / "config" / "real.rviz")],   # left_arm, scaling 0.1
+             parameters=[cfg.robot_description, cfg.robot_description_semantic, cfg.planning_pipelines, cfg.robot_description_kinematics,
+                         cfg.joint_limits], condition=IfCondition(LaunchConfiguration("use_rviz"))),
     ])

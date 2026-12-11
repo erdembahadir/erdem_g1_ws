@@ -65,7 +65,7 @@ class T(Node):
     def is_valid(self, joints, group):
         r = GetStateValidity.Request(); r.group_name = group
         r.robot_state.joint_state.name = list(joints); r.robot_state.joint_state.position = list(joints.values())
-        res = self.call(self.valid, r); return res.valid, [(c.body_name_1, c.body_name_2) for c in res.contacts]
+        res = self.call(self.valid, r); return res.valid, [(c.contact_body_1, c.contact_body_2) for c in res.contacts]
 
     def go(self, group, goal_constraints, label, execute=True, quiet=False):
         req = MotionPlanRequest(); req.group_name = group; req.num_planning_attempts = 5
