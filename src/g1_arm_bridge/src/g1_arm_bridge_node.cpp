@@ -259,8 +259,9 @@ class G1ArmBridge : public rclcpp::Node {
 
   void logStartup(const std::string &mode) {
     RCLCPP_INFO(get_logger(), "g1_arm_bridge up: output_mode=%s hand_state_source=%s (wall time)", mode.c_str(), hand_state_source_.c_str());
-    RCLCPP_INFO(get_logger(), "body gains (kp/kd): motors 0-12 %.0f/%.1f, waist roll/pitch (13-14) %.0f/%.1f, arms (15-28) %.0f/%.1f (defaults from unitree_ros2 g1_low_level_example); mode_pr=PR, CRC enabled",
-                kp_[0], kd_[0], kp_[13], kd_[13], kp_[15], kd_[15]);
+    RCLCPP_INFO(get_logger(), "body gains (kp/kd): hip %.0f/%.1f, knee %.0f/%.1f, ankle %.0f/%.1f, waist yaw %.0f/%.1f, waist roll/pitch %.0f/%.1f, arms %.0f/%.1f (profile defaults from %s); mode_pr=PR, CRC enabled",
+                kp_[0], kd_[0], kp_[3], kd_[3], kp_[4], kd_[4], kp_[12], kd_[12], kp_[13], kd_[13], kp_[15], kd_[15],
+                real_lowcmd_ ? "unitree_sdk2 g1_ankle_swing_example" : "unitree_ros2 g1_low_level_example");
     RCLCPP_INFO(get_logger(), "hands: kp %.2f kd %.2f, mode byte = id | (1<<4) enable, no CRC; Dex3 motor map (same for both hands):", hand_kp_, hand_kd_);
     for (const char *side : {"left", "right"})
       for (int k = 0; k < kNumHandMotors; ++k)
@@ -779,19 +780,27 @@ class G1ArmBridge : public rclcpp::Node {
   }
 
   // ---------------------------------------------------------------- gravity compensation
-  // Runtime change of gravity_comp_scale (managed modes): ramped over kGravityRampSeconds, refused while a trajectory runs.
+  // Runtime change of default_goal_tolerance (next goal) and gravity_comp_scale (managed modes): ramped over kGravityRampSeconds, refused while a trajectory runs.
   static constexpr double kGravityRampSeconds = 2.0;
   rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter> &ps) {
     rcl_interfaces::msg::SetParametersResult res;
     res.successful = true;
-    double target = gravity_scale_target_;
+    double target = gravity_scale_target_, tolerance = default_goal_tol_;
     for (const auto &p : ps) {
       if (p.get_name() == "gravity_comp" || p.get_name() == "gravity_comp_waist") res.reason = p.get_name() + " cannot change at runtime";
+      else if (p.get_name() == "default_goal_tolerance") {
+        if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.01 && p.as_double() <= 0.2)) res.reason = "default_goal_tolerance must be a double in [0.01, 0.2] rad";
+        else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the tolerance while holding still"; tolerance = p.as_double(); }
+      }
       else if (p.get_name() != "gravity_comp_scale") continue;
       else if (!gravity_comp_) res.reason = "gravity_comp is false: restart the bridge with it enabled";
       else if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.0 && p.as_double() <= 1.0)) res.reason = "gravity_comp_scale must be a double in [0.0, 1.0] (write 1.0, not 1)";
       else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the scale while holding still"; target = p.as_double(); }
       if (!res.reason.empty()) { res.successful = false; return res; }
+    }
+    if (tolerance != default_goal_tol_) {
+      RCLCPP_WARN(get_logger(), "default_goal_tolerance %.3f -> %.3f rad", default_goal_tol_, tolerance);
+      default_goal_tol_ = tolerance;
     }
     if (target != gravity_scale_target_) {
       gravity_scale_target_ = target;

@@ -291,7 +291,7 @@ The bridge always applies, whatever sends the goal: 0.5 rad/s cap, URDF joint li
     ros2 param set /g1_arm_bridge gravity_comp_scale 0.5          # ramped over 2 s; refused while a trajectory runs; write 1.0, not 1
     python3 /ws/scripts/tools/g1_gravity_check_real.py            # only if CONSISTENT: 1.0, and check again. Otherwise 0.0
 
-Pose goals (steps 1-3) only after that.
+With 1.0 consistent, also tighten the success check: `ros2 param set /g1_arm_bridge default_goal_tolerance 0.05` (0.15 on the real profile because of sag with compensation off). Pose goals (steps 1-3) only after that.
 
 **How to abort**
 - Stop this motion, keep holding: **Ctrl-C** in the `g1_pose_goal.py` terminal (tested), or RViz **Stop** (not tested).

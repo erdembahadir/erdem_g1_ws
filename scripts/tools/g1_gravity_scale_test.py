@@ -109,6 +109,10 @@ try:
     check("legs and waist tau stay 0", all(t == 0 for c in cmds for t in c[1][:15]))
     for bad in ("1.5", "-0.1"):
         check(f"scale {bad} refused", "failed" in set_scale(bad).lower() and abs(float(diag["gravity_comp_scale"]) - 1.0) < 1e-6)
+    def set_tol(v):
+        return run(["ros2", "param", "set", "/g1_arm_bridge", "default_goal_tolerance", v], "tol.log")[1]
+    check("goal tolerance 0.05 accepted and logged", "successful" in set_tol("0.05") and "0.150 -> 0.050 rad" in open(b.log).read())
+    check("goal tolerance 0.5 refused", "failed" in set_tol("0.5").lower())
     check("gravity_comp_waist refused", "cannot change" in run(["ros2", "param", "set", "/g1_arm_bridge", "gravity_comp_waist", "true"], "p2.log")[1])
     spin(1)
     rc, text = run(CHECK, "check_sim.log")
