@@ -36,6 +36,10 @@ def stop(p, sig=signal.SIGINT, wait=20):
             p.wait(wait)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
+    try:   # children (move_group) can outlive their launch parent: end the rest of the group
+        time.sleep(1.0); os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def bridge(log):

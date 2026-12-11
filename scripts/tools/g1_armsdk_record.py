@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Passive recorder for arm_sdk runs (subscribes only): the command topic, /g1_arm_bridge/diagnostics, /lowstate and the /arm_sdk publisher count.
-Usage: g1_armsdk_record.py [--topic /arm_sdk_dryrun] [--csv file]   Stop with Ctrl-C (or SIGTERM): prints the summary."""
+"""Passive recorder for arm_sdk and lowcmd runs (subscribes only): the command topic, /g1_arm_bridge/diagnostics, /lowstate and the /arm_sdk and
+/lowcmd publisher counts. For lowcmd topics "weight" is the gain ramp (left shoulder kp / 40) and damping samples (kp 0) are reported apart.
+Usage: g1_armsdk_record.py [--topic /arm_sdk_dryrun | /lowcmd_dryrun] [--csv file]   Stop with Ctrl-C (or SIGTERM): prints the summary."""
 import argparse, signal, sys, time
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -12,6 +13,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--topic", default="/arm_sdk_dryrun")
 ap.add_argument("--csv")
 a = ap.parse_args()
+LOWCMD = "lowcmd" in a.topic
 rclpy.init()
 n = rclpy.create_node("g1_armsdk_record")
 cmds, diags, counts, q = [], [], [], [None]
@@ -20,8 +22,9 @@ be = QoSProfile(depth=2000, reliability=ReliabilityPolicy.BEST_EFFORT)
 
 def on_cmd(m, info):
     # source timestamp from the writer: independent of this process's scheduling
-    cmds.append((info["source_timestamp"] * 1e-9, m.motor_cmd[29].q, [m.motor_cmd[i].q for i in range(12, 29)], list(q[0]) if q[0] else None,
-                 any(m.motor_cmd[i].kp or m.motor_cmd[i].q or m.motor_cmd[i].tau for i in range(12))))
+    cmds.append((info["source_timestamp"] * 1e-9, m.motor_cmd[15].kp / 40.0 if LOWCMD else m.motor_cmd[29].q, [m.motor_cmd[i].q for i in range(12, 29)], list(q[0]) if q[0] else None,
+                 any(m.motor_cmd[i].kp or m.motor_cmd[i].q or m.motor_cmd[i].tau for i in range(12)),
+                 LOWCMD and all(c.kp == 0.0 and c.tau == 0.0 for c in list(m.motor_cmd)[:29])))
 
 
 n.create_subscription(LowCmd, a.topic, on_cmd, be)
@@ -30,10 +33,10 @@ n.create_subscription(DiagnosticArray, "/g1_arm_bridge/diagnostics", lambda m: d
 
 
 def count():
-    c = n.count_publishers("/arm_sdk")
+    c = (n.count_publishers("/arm_sdk"), n.count_publishers("/lowcmd"))
     if not counts or counts[-1][1] != c:
         counts.append((time.time(), c))
-        print(f"/arm_sdk publisher count: {c}", flush=True)
+        print(f"publisher counts: /arm_sdk {c[0]}, /lowcmd {c[1]}", flush=True)
 
 
 n.create_timer(0.2, count)
@@ -47,20 +50,32 @@ def stop(*_):
 
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
+rx_errors = 0
 try:
-    rclpy.spin(n)
+    while rclpy.ok():
+        try:
+            rclpy.spin_once(n, timeout_sec=0.1)
+        except RuntimeError:   # rclpy can fail to convert a sample while its writer disappears: keep what we have and go on
+            rx_errors += 1
 except (KeyboardInterrupt, ExternalShutdownException):
     pass
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 print("\n===== summary")
 print(f"messages on {a.topic}: {len(cmds)}")
-print(f"/arm_sdk publisher counts seen: {sorted(set(c for _, c in counts))}")
+if rx_errors:
+    print(f"receive errors ignored: {rx_errors}")
+print(f"/arm_sdk publisher counts seen: {sorted(set(c[0] for _, c in counts))}; /lowcmd: {sorted(set(c[1] for _, c in counts))}")
 if cmds:
     # split into engagements (gap > 0.2 s)
     runs = [[cmds[0]]]
     for c in cmds[1:]:
         (runs.append([c]) if c[0] - runs[-1][-1][0] > 0.2 else runs[-1].append(c))
     for k, r in enumerate(runs):
+        t0 = r[0][0]
+        damp = [c for c in r if c[5]]
+        if damp:
+            print(f"  damping (kp 0, tau 0, 29 motors): {len(damp)} msgs, {damp[-1][0] - damp[0][0]:.2f} s, last message is damping: {r[-1][5]}")
+        r = [c for c in r if not c[5]] or r
         t0 = r[0][0]
         w = [c[1] for c in r]
         up = next((c[0] - t0 for c in r if c[1] >= 0.999), None)
@@ -82,7 +97,7 @@ if cmds:
               f"max weight step {max((abs(y - x) for x, y in zip(w, w[1:])), default=0):.4f}")
         print(f"  |command - measured| [rad]: first message {e0:.4f}, max during first 3 s {ei:.4f}, max overall {e:.4f}")
         print(f"  command velocity: max {vel:.3f} rad/s (0.1 s windows), max step between messages {step:.5f} rad")
-        print(f"  legs (0-11) non-zero in any message: {any(c[4] for c in r)}")
+        print(f"  legs (0-11) non-zero in any message: {any(c[4] for c in r)} (expected {LOWCMD})")
 if diags:
     print(f"diagnostics: {len(diags)} msgs, {len(diags) / max(diags[-1][0] - diags[0][0], 1e-6):.1f} Hz, foreign_messages {diags[-1][1]['foreign_messages']}")
 if a.csv and cmds:

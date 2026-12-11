@@ -47,7 +47,7 @@ def main():
     urdf = subprocess.check_output(["xacro", subprocess.check_output(["ros2", "pkg", "prefix", "g1_moveit_config"], text=True).strip() + "/share/g1_moveit_config/config/g1.urdf.xacro"], text=True)
     import yaml
     ypath = tempfile.mkstemp(suffix=".yaml")[1]
-    yaml.safe_dump({"/**": {"ros__parameters": {"robot_description": urdf}}}, open(ypath, "w"))
+    yaml.safe_dump({"/**": {"ros__parameters": {"robot_description": urdf, "lowcmd_profile": "sim"}}}, open(ypath, "w"))
     try:
         n.spin(1.5)
         print("== baseline")

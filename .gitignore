@@ -27,3 +27,6 @@ docker/vendor/*.zip
 
 # credentials (never commit)
 .secrets/
+
+# recorded robot data
+bags/
