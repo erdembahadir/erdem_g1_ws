@@ -1,9 +1,9 @@
 # Sourced by the control shell of scripts/g1_laptop_up.sh (inside g1_shell). Functions, so they also work in scripted shells.
 _g1_trigger() { timeout 15 ros2 service call "/g1_arm_bridge/$1" std_srvs/srv/Trigger | tail -1; }
 g1_engage()  { _g1_trigger engage; }
-g1_release() {   # MOVES: back to the engage pose
-  echo "release MOVES the arms back to the engage pose (unchecked path; after --ready it hits the hips). Safe end instead: L2+B."
-  local a; read -r -p "Return move anyway? [y/N] " a; [ "$a" = y ] || { echo "nothing sent"; return 1; }; _g1_trigger release
+g1_release() {   # MOVES: the bridge's safe return
+  echo "release MOVES: shoulders roll out to about 48 deg, the joints go back, then the arms sink over 3 s. Without motion: L2+B."
+  local a; read -r -p "Release now? [y/N] " a; [ "$a" = y ] || { echo "nothing sent"; return 1; }; _g1_trigger release
 }
 g1_diag() {
   timeout 8 ros2 topic echo --once /g1_arm_bridge/diagnostics | awk '/key:/{k=$3} /value:/{v=$2; gsub(/\x27/,"",v); if (k ~ /^(state|dry_run|active_controllers|heartbeat_age_s|gravity_comp_scale|remote_data|max_error_rad)$/) print "  " k ": " v}'

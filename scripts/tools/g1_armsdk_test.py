@@ -174,8 +174,8 @@ try:
     check("released to IDLE", wait_state("IDLE", 20), f"after {time.time() - t0:.2f} s")
     d = {s: [h[0] for h in hist if h[1] == s] for s in ("RETURNING", "RAMP_OUT", "ZERO")}
     print("    durations: " + ", ".join(f"{s} {v[-1] - v[0]:.2f} s" for s, v in d.items() if v))
-    arm = [abs(cmds[-1][2][k] - q0[f"left_{j}_joint"]) for k, j in zip(range(3, 10), "shoulder_pitch shoulder_roll shoulder_yaw elbow wrist_roll wrist_pitch wrist_yaw".split())]
-    check("final command = engage pose, weight 0", max(arm) < 0.005 and cmds[-1][1] == 0.0, f"(diff {max(arm):.4f} rad)")
+    arm = [abs(cmds[-1][2][k] - q0[f"left_{j}_joint"]) for k, j in zip(range(3, 10), "shoulder_pitch shoulder_roll shoulder_yaw elbow wrist_roll wrist_pitch wrist_yaw".split()) if j != "shoulder_roll"]
+    check("final command = engage pose with the shoulder rolled out, weight 0", max(arm) < 0.005 and abs(cmds[-1][2][4] - max(0.85, q0["left_shoulder_roll_joint"])) < 0.005 and cmds[-1][1] == 0.0, f"(diff {max(arm):.4f} rad, roll {cmds[-1][2][4]:.3f})")
     check("release velocity <= 0.5 rad/s", velocity(cmds) <= 0.51, f"(max {velocity(cmds):.3f})")
     k = len(cmds); spin(1.0)
     check("publishing stopped after release", len(cmds) == k)

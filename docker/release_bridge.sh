@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Orin-local stop, run INSIDE the container:   /ws/docker/release_bridge.sh      (from the Orin host: sudo ./docker/exec.sh /ws/docker/release_bridge.sh)
-# Calls /g1_arm_bridge/release over local DDS: no laptop, zenoh or heartbeat needed. NOT an instant stop: the bridge first returns to the
-# engage pose (<= 0.5 rad/s), then damps. For damping at once: Ctrl-C twice in the bridge's terminal.
+# Calls /g1_arm_bridge/release over local DDS: no laptop, zenoh or heartbeat needed. NOT an instant stop: the bridge first does its safe
+# return (shoulders out, joints back, <= 0.5 rad/s), then ramps kp down over 3 s. For damping at once: Ctrl-C twice in the bridge's terminal.
 # G1_SKIP_ENV=1 exists for tests on the laptop.
 set -uo pipefail
 [ "${G1_SKIP_ENV:-0}" = 1 ] || source "$(dirname "${BASH_SOURCE[0]}")/env_robot.sh" >/dev/null

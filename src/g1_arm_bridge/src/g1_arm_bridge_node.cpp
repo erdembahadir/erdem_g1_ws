@@ -8,6 +8,9 @@
 // output_mode arm_sdk (real robot, Unitree's controller keeps running): publishes /arm_sdk (or /arm_sdk_dryrun with dry_run) for motors
 // 12-28 with the blend weight in motor_cmd[29].q. Nothing is published until ~/engage. States:
 //   WAIT_STATE -> IDLE -> RAMP_IN (weight 0->1, 3 s) -> ACTIVE -> RETURNING (back to the engage pose) -> RAMP_OUT (->0) -> ZERO (0.5 s) -> IDLE
+// RETURNING (startReturn) never drives back into the engage pose, where the hands may rest on the hips: shoulder rolls out to
+// return_shoulder_roll first, then elbow / wrists back, then shoulder yaw, then pitch, a roll further out comes in to that angle last; the rolls are not brought in under
+// power: RAMP_OUT takes kp to 0 and the arms sink on the damping kd. An arm already at the engage pose except for its roll does not move.
 // Normal release (~/release, first SIGINT/SIGTERM) goes through RETURNING; faults (stale /lowstate, foreign command messages) hold and ramp
 // out over 3 s; a second signal ramps out over 2 s at once.
 //
@@ -162,6 +165,7 @@ class G1ArmBridge : public rclcpp::Node {
     guard_startup_wait_ = declare_parameter<double>("guard_startup_wait", 1.0);
     lowcmd_silence_ = std::max(1.5, declare_parameter<double>("lowcmd_silence", 1.5));
     guard_period_ = declare_parameter<double>("guard_period", 0.1);
+    return_roll_ = std::clamp(declare_parameter<double>("return_shoulder_roll", 0.85), 0.5, 1.5);   // outward shoulder roll of the return pose [rad]
     const std::string gm_xml = declare_parameter<std::string>("gravity_model_description", "");   // empty: use robot_description
     gc_ = std::make_unique<GravityCompensator>(gm_xml.empty() ? urdf_xml : gm_xml);
     gravity_model_is_robot_ = gm_xml.empty();
@@ -201,7 +205,6 @@ class G1ArmBridge : public rclcpp::Node {
         RCLCPP_WARN(get_logger(), "link watchdog is OFF (require_heartbeat false)");
       }
       if (managed_) {
-        param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) { return onSetParameters(ps); });
         using Trigger = std_srvs::srv::Trigger;
         engage_srv_ = create_service<Trigger>("~/engage", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { r->success = engage(r->message); });
         release_srv_ = create_service<Trigger>("~/release", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { release(); r->success = !stopped_; r->message = std::string("state ") + stateName(state_) + (stopped_ ? ": remote e-stop, already damped, nothing to release" : ""); });
@@ -210,6 +213,13 @@ class G1ArmBridge : public rclcpp::Node {
       if (hands_enabled_) hand_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / hand_rate), [this] { handTick(); });
     }
     js_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / js_rate), [this] { jointStateTick(); });
+
+    // runtime parameter whitelist (every mode, also through zenoh set_parameters): everything else is rejected and logged. Registered after all declarations.
+    pre_param_cb_ = add_pre_set_parameters_callback([this](std::vector<rclcpp::Parameter> &ps) {
+      for (const auto &p : ps)
+        if (!has_parameter(p.get_name())) RCLCPP_WARN(get_logger(), "parameter change REJECTED: '%s' is not a parameter of this node", p.get_name().c_str());
+    });
+    param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) { return onSetParameters(ps); });
 
     logStartup(output_mode);
     guard_start_ = now();
@@ -749,8 +759,41 @@ class G1ArmBridge : public rclcpp::Node {
     if ((state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING || holding()) && (now() - last_lowstate_).seconds() > lowstate_timeout_) { fault("release with stale /lowstate: no return move"); return; }
     if (state_ != ArmState::ACTIVE && !holding()) return;
     abortGoals("release");
-    for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = engage_q_[i];
+    startReturn();
+  }
+  // Return in phases (see the header comment): the arms never move toward the body with their shoulders in.
+  static int rollJoint(int side) { return kFirstArmMotor + 7 * side + 1; }
+  static double outward(int side) { return side == 0 ? 1.0 : -1.0; }   // sign of shoulder roll away from the body
+  double returnRoll(int side) const { return std::max(return_roll_, outward(side) * engage_q_[rollJoint(side)]); }
+  void startReturn() {
+    for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = cmd_[i];
+    for (int side = 0; side < 2; ++side) {
+      const int roll = rollJoint(side), first = roll - 1;
+      return_arm_[side] = outward(side) * cmd_[roll] > returnRoll(side) + 0.1;
+      for (int i = first; i < first + 7; ++i)
+        if (i != roll && std::fabs(cmd_[i] - engage_q_[i]) > 0.1) return_arm_[side] = true;
+      if (return_arm_[side]) target_[roll] = outward(side) * std::max(outward(side) * cmd_[roll], returnRoll(side));
+    }
+    return_phase_ = 1;
+    RCLCPP_WARN(get_logger(), "return: left arm %s, right arm %s; then kp ramps down over %.0f s and the arms sink on the damping kd",
+                return_arm_[0] ? "shoulder out, then joints back" : "stays", return_arm_[1] ? "shoulder out, then joints back" : "stays", kReleaseRampSeconds);
     setState(ArmState::RETURNING);
+  }
+  bool nextReturnPhase() {   // true: another phase was started
+    // joint within the arm: 0 shoulder pitch, 1 roll, 2 yaw, 3 elbow, 4-6 wrist. Order found with scripts/tools/g1_return_geometry.py: elbow and
+    // wrists BEFORE shoulder yaw, yaw before pitch (other orders sweep the hand into the hip from some poses).
+    static constexpr unsigned kPhaseJoints[3] = {0b1111000, 0b0000100, 0b0000001};
+    if (return_phase_ <= 3) {
+      for (int i = firstManaged(); i < kNumBody; ++i) {
+        if (i < kFirstArmMotor) { if (return_phase_ == 1) target_[i] = engage_q_[i]; continue; }   // arm_sdk: waist with the first group
+        if (return_arm_[(i - kFirstArmMotor) / 7] && (kPhaseJoints[return_phase_ - 1] >> ((i - kFirstArmMotor) % 7) & 1)) target_[i] = engage_q_[i];
+      }
+    } else if (return_phase_ == 4) {
+      for (int side = 0; side < 2; ++side)
+        if (return_arm_[side]) target_[rollJoint(side)] = outward(side) * returnRoll(side);
+    } else return false;
+    ++return_phase_;
+    return true;
   }
 
   void managedTick() {
@@ -799,7 +842,7 @@ class G1ArmBridge : public rclcpp::Node {
       max_cmd_step_ = std::max(max_cmd_step_, std::fabs(d));
       remaining = std::max(remaining, std::fabs(goal - cmd_[i]));
     }
-    if (state_ == ArmState::RETURNING && remaining < 1e-4) {
+    if (state_ == ArmState::RETURNING && remaining < 1e-4 && !nextReturnPhase()) {
       if (real_lowcmd_) { ramp_rate_ = std::max(weight_, 1e-3) / kReleaseRampSeconds; setState(ArmState::RAMP_OUT); }   // planned release only; faults damp at once
       else startRampOut(2.0);
     }
@@ -865,27 +908,35 @@ class G1ArmBridge : public rclcpp::Node {
   // ---------------------------------------------------------------- gravity compensation
   // Runtime change of default_goal_tolerance (next goal) and gravity_comp_scale (managed modes): ramped over kGravityRampSeconds, refused while a trajectory runs.
   static constexpr double kGravityRampSeconds = 2.0;
-  static constexpr double kReleaseRampSeconds = 1.0;   // lowcmd real: kp and tau_ff ramp to 0 after the return, then DAMPING
+  static constexpr double kReleaseRampSeconds = 3.0;   // lowcmd real: kp and tau_ff ramp to 0 after the return (arms sink), then DAMPING
   rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter> &ps) {
     rcl_interfaces::msg::SetParametersResult res;
     res.successful = true;
     double target = gravity_scale_target_, tolerance = default_goal_tol_, limit = tracking_limit_;
+    bool moving = false;
+    for (const auto &c : controllers_) moving = moving || c->goal != nullptr;
     for (const auto &p : ps) {
-      if (p.get_name() == "gravity_comp" || p.get_name() == "gravity_comp_waist") res.reason = p.get_name() + " cannot change at runtime";
-      else if (p.get_name() == "default_goal_tolerance") {
-        if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.01 && p.as_double() <= 0.2)) res.reason = "default_goal_tolerance must be a double in [0.01, 0.2] rad";
-        else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the tolerance while holding still"; tolerance = p.as_double(); }
+      const std::string &name = p.get_name();
+      const bool num = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE;
+      const double v = num ? p.as_double() : 0.0;
+      auto within = [&](double lo, double hi) { return num && v >= lo && v <= hi; };
+      if (name == "gravity_comp_scale") {
+        if (!gravity_comp_) res.reason = "gravity_comp is false: restart the bridge with it enabled";
+        else if (!within(0.0, 1.0)) res.reason = "gravity_comp_scale must be a double in [0.0, 1.0] (write 1.0, not 1)";
+        else target = v;
+      } else if (name == "default_goal_tolerance") {
+        if (!within(0.03, 0.2)) res.reason = "default_goal_tolerance must be a double in [0.03, 0.2] rad";
+        else tolerance = v;
+      } else if (name == "tracking_error_limit") {
+        if (!within(0.1, 0.3)) res.reason = "tracking_error_limit must be a double in [0.1, 0.3] rad";
+        else limit = v;
+      } else res.reason = name + " cannot change at runtime (only gravity_comp_scale, default_goal_tolerance, tracking_error_limit)";
+      if (res.reason.empty() && moving) res.reason = "a trajectory is running: change " + name + " while holding still";
+      if (!res.reason.empty()) {
+        RCLCPP_WARN(get_logger(), "parameter change REJECTED: %s = %s: %s", name.c_str(), p.value_to_string().c_str(), res.reason.c_str());
+        res.successful = false;
+        return res;
       }
-      else if (p.get_name() == "tracking_error_limit") {
-        const bool ok = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE && (p.as_double() == 0.0 || (p.as_double() >= 0.05 && p.as_double() <= 0.6));
-        if (!ok) res.reason = "tracking_error_limit must be a double, 0.0 (off) or in [0.05, 0.6] rad";
-        else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the limit while holding still"; limit = p.as_double(); }
-      }
-      else if (p.get_name() != "gravity_comp_scale") continue;
-      else if (!gravity_comp_) res.reason = "gravity_comp is false: restart the bridge with it enabled";
-      else if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.0 && p.as_double() <= 1.0)) res.reason = "gravity_comp_scale must be a double in [0.0, 1.0] (write 1.0, not 1)";
-      else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the scale while holding still"; target = p.as_double(); }
-      if (!res.reason.empty()) { res.successful = false; return res; }
     }
     if (limit != tracking_limit_) {
       RCLCPP_WARN(get_logger(), "tracking_error_limit %.3f -> %.3f rad", tracking_limit_, limit);
@@ -1044,6 +1095,10 @@ class G1ArmBridge : public rclcpp::Node {
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr heartbeat_sub_;
   double damping_kd_{1.0}, damping_time_{1.0}, lowcmd_silence_{1.5}, arm_damping_kd_{1.0}, tracking_limit_{0.25}, tracking_time_{0.2};
   std::array<double, kNumBody> over_{};
+  double return_roll_{0.85};
+  int return_phase_{0};
+  bool return_arm_[2]{false, false};
+  rclcpp::node_interfaces::PreSetParametersCallbackHandle::SharedPtr pre_param_cb_;
   bool stopped_{false}, stop_publishes_{false}, remote_seen_{false};
   int estop_samples_{0};
   std::chrono::steady_clock::time_point stop_time_{};

@@ -11,14 +11,14 @@ stop() {   # <name> <seconds>
   for _ in $(seq 1 $(($2 * 2))); do ctl alive "$1" || { echo "  $1: stopped"; return 0; }; sleep 0.5; done
   return 1
 }
-# SIGINT makes an engaged bridge MOVE back to its engage pose. After --ready that path drives the hands into the hips: ask first.
+# SIGINT makes an engaged bridge MOVE (its safe return: shoulders out, joints back, then kp to 0 and the arms sink): ask first.
 if ctl alive bridge; then
   state="$(in_c timeout 6 ros2 topic echo --once /g1_arm_bridge/diagnostics 2>/dev/null | grep -A1 'key: state$' | awk '/value:/{print $2}')"
   case "$state" in
     IDLE|STOPPED|WAIT_STATE) ;;
-    *) echo "g1_down: bridge state '${state:-unknown}': stopping it MOVES the arms back to the engage pose (unchecked path; after --ready it hits the hips)."
-       echo "         Safe end instead: press L2+B (damping, no motion), then run g1_down.sh again."
-       read -r -p "         Return move anyway? [y/N] " a; [ "$a" = y ] || { echo "g1_down: nothing stopped"; exit 1; } ;;
+    *) echo "g1_down: bridge state '${state:-unknown}': stopping it releases: shoulders roll out, the joints go back, then the arms sink over 3 s."
+       echo "         To stop without any motion: press L2+B (damping), then run g1_down.sh again."
+       read -r -p "         Release now? [y/N] " a; [ "$a" = y ] || { echo "g1_down: nothing stopped"; exit 1; } ;;
   esac
 fi
 stop bridge 60 || { echo "g1_down: the bridge is STILL RUNNING after 60 s. NOT killing it. Look at its terminal (Ctrl-C twice there = damping at once). zenoh and recorder left running." >&2; exit 1; }

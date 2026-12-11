@@ -3,7 +3,7 @@
 #   /ws/docker/run_bridge_armsdk.sh dry    publishes /arm_sdk_dryrun only: /arm_sdk gets no publisher, the robot cannot move
 #   /ws/docker/run_bridge_armsdk.sh live   publishes /arm_sdk: THE ROBOT CAN MOVE (asks for confirmation)
 # Nothing is published until `ros2 service call /g1_arm_bridge/engage std_srvs/srv/Trigger`. Hands are disabled (no /dex3 publishers).
-# Ctrl-C releases (returns to the engage pose, then ramps the weight down); Ctrl-C twice ramps down at once. Do not close the terminal.
+# Ctrl-C releases (shoulders out, joints back to the engage pose, then the weight ramps down); Ctrl-C twice ramps down at once. Do not close the terminal.
 # Extra arguments are appended to --ros-args. G1_WS_DIR (default /ws) and G1_SKIP_ENV=1 exist for tests on the laptop.
 set -uo pipefail
 case "${1:-}" in dry) DRY=true ;; live) DRY=false ;; *) echo "usage: $0 dry|live" >&2; exit 2 ;; esac

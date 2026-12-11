@@ -12,7 +12,8 @@
 #   ros2 param set /g1_arm_bridge gravity_comp_scale 0.5      (ramped over 2 s; compare first with scripts/tools/g1_gravity_check_real.py)
 # Damping (kp 0): arm joints kd 8.0 (a raised arm drops slowly), legs and waist kd 1.0. An arm joint > 0.25 rad off its command for 0.2 s:
 # TRACKING_ABORT (hold, until ~/engage or ~/release).
-# Ctrl-C: return to the engage pose, then damping, then exit. Ctrl-C twice: damping at once. Do NOT close the terminal or kill -9: the motors
+# Release / Ctrl-C once (safe return): shoulders roll out to 0.85 rad, the other joints go back to the engage pose (pitch after yaw/elbow/wrists), then kp
+# ramps to 0 over 3 s and the arms sink on the damping kd; they are never driven back to the body. Ctrl-C twice: damping at once. Do NOT close the terminal or kill -9: the motors
 # keep the last command they received.
 # Extra arguments are appended to --ros-args. G1_WS_DIR (default /ws) and G1_SKIP_ENV=1 exist for tests on the laptop.
 set -uo pipefail

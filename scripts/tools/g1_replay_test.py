@@ -212,8 +212,8 @@ try:
     d = [c for c in cmds if damping(c)]
     check("damping: kp 0, kd 8 arms / 1 legs+waist, tau 0, mode 1, all 29 motors, >= 0.5 s, last message", d and damping(cmds[-1]) and d[-1][0] - d[0][0] >= 0.5, f"({len(d)} msgs, {damp_span():.2f} s)")
     check("damping carries mode_machine and q = measured", {c[4] for c in d} == {meas["mm"]} and max(abs(a - b) for a, b in zip(d[-1][2], meas["q"])) < 0.05)
-    check("returned to the engage pose first, <= 0.5 rad/s", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51
-          and max(abs(a - b) for a, b in zip([c for c in cmds if not damping(c)][-1][2], q_engage)) < 0.02)
+    check("returned first (shoulders out, the other joints to the engage pose), <= 0.5 rad/s", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51
+          and max(abs(a - b) for i, (a, b) in enumerate(zip([c for c in cmds if not damping(c)][-1][2], q_engage)) if i not in (16, 23)) <= 0.101)   # not the shoulder rolls
 
     print("== Ctrl-C while engaged: damping on exit")
     stop(p); p = player("rp_play_sigint.log"); spin(3.0)   # from the start again

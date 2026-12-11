@@ -13,6 +13,21 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 ## State left behind
 - Orin `~/erdem_g1_ws`: deployed from 52ebd55 (later commits are docs only, see `.deployed_commit`). Image `erdem_g1:jazzy` includes the zenoh bridge; workspace built. Build containers there cannot reach github.com:443, hence `docker/vendor/` (do not change the Orin's Docker networking).
 
+## In progress (checkpoint 2026-12-11, PC shut down mid-task)
+**Do not deploy this commit to the Orin before the items below are done.** Last fully tested state: `2c7ec00` (all suites passed there; its `release` after `--ready` drives the hands into the hips).
+
+**1. Safe return** (`startReturn` / `nextReturnPhase` in `g1_arm_bridge`): implemented and **builds**; the bridge has **never been run** with it. Order: shoulder rolls out to 0.85 rad, elbows + wrists, shoulder yaw, shoulder pitch, roll in to 0.85; kp ramp now 3 s (was 1 s); rolls never brought back in under power. Same path for release, Ctrl-C once, release after LINK_LOST / TRACKING_ABORT; faults and L2+B do not move.
+- Offline sweep (`g1_return_geometry.py --poses 150`, replica of the path, 2 cm criterion), final joint order, stopped after 6 of 8 sets: front workspace no sag L/R and sag L/R: **0 failures** (worst 5.8 / 6.8 / 6.4 / 6.2 cm). Whole joint range no sag: left **1 failure** (1.0 cm, left wrist to head, from [-2.86, -1.08, 1.6, 0.86, -1.12, 0.63, -1.19]: arm overhead behind the back; no joint order or park angle tried changes it), right 0 (6.2 cm). **Whole joint range with sag: not run for this order.**
+- Earlier orders failed (hand into the hip, 0.0 cm): yaw together with or before the elbow, and pitch before yaw.
+- `g1_return_test.py` (real bridge + sagging fake robot: after `--ready`, after a reaching move, SRDF ready, hard poses, link loss, Ctrl-C): **written, never run**.
+- Clearance is not guaranteed for arbitrary poses (no collision-aware planning; other arm and obstacles ignored). Offline model only.
+
+**2. Parameter whitelist** (`gravity_comp_scale` [0,1], `default_goal_tolerance` [0.03,0.2], `tracking_error_limit` [0.1,0.3], everything else rejected and logged): builds, **not tested at all** (incl. undeclared names and through zenoh).
+
+**3. Gravity-comp steps** (session steps 21-26, `g1_tool.sh gravity`): written, **not rehearsed**; `g1_tool.sh gravity` never run.
+
+**Not rerun since the last bridge change** (all of them): `g1_lowcmd_test.py`, `g1_link_test.py`, `g1_replay_test.py`, `g1_armsdk_test.py` (not run in this whole session), `g1_tracking_test.py`, `g1_gravity_scale_test.py`, `g1_zenoh_dryrun_test.sh`, `g1_estop_test.py`, session-script rehearsal. The expectations in lowcmd / replay / armsdk tests were edited for the new return and have not run either.
+
 ## Phase 5c (branch wip/5c-armsdk): Part A done, Part B (real dry run) pending
 ### Plan (agreed 2026-12-11)
 - **Today: path B only.** Robot suspended on the gantry, debug mode, our lowcmd bridge, arms only.
@@ -39,14 +54,14 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 6. At the real resting pose (bag) the right thumb touches the hip: MoveIt rejects the start state until the shoulders are rolled out (README operator sheet, step 1).
 
 ### Tracking-error abort
-- Any arm joint more than `tracking_error_limit` (0.25 rad = about 10 Nm at kp 40; 0.0 = off) from its command for 0.2 s while ACTIVE or RETURNING: state TRACKING_ABORT, trajectory aborted, that arm (and any moving one) holds its measured pose, goals rejected until `engage`, or `release`. Not in dry run.
+- Any arm joint more than `tracking_error_limit` (0.25 rad = about 10 Nm at kp 40; 0.0 = off at startup only, runtime range 0.1-0.3) from its command for 0.2 s while ACTIVE or RETURNING: state TRACKING_ABORT, trajectory aborted, that arm (and any moving one) holds its measured pose, goals rejected until `engage`, or `release`. Not in dry run.
 - 0.25 because the modelled sag with compensation off reaches 0.22 rad with the arm outstretched (0.18 within `--ready` +-0.5). With gravity comp 1.0 consistent: `ros2 param set /g1_arm_bridge tracking_error_limit 0.15`.
 - Damping `kd` (decided 2026-12-11): arm joints 8.0, legs and waist 1.0, default of `run_bridge_lowcmd.sh` (dry and live; logged at startup). `unitree_rl_gym` damps with kp 0, kd 8. At kd 1 a raised arm (up to ~9 Nm at the shoulder) would drop fast.
 
-### Next robot session (robot SUSPENDED, gravity comp OFF, hands disabled)
+### Next robot session (robot SUSPENDED, hands disabled; gravity comp starts OFF, staged on at steps 21-26)
 Roles: A holds the remote and the power switch, B types. One command per step. Orin commands run in `~/erdem_g1_ws` on the Orin; two Orin terminals (bridge, spare) and two laptop windows (RViz, control shell).
 **Never run sim tests while the laptop launch / zenoh is connected to the Orin** (shared DDS domain 0 on loopback).
-**Never `release` / Ctrl-C once / `g1_down.sh` while engaged after `--ready`** (hands into the hips, README warning). End with L2+B.
+**Ending:** L2+B (damping, no motion) or the safe release (README "Safe release": shoulders out, joints back, arms sink). The safe release has only run in sim: first time on the robot, keep a thumb on L2+B.
 
 | # | Where | Command | Look for |
 |---|---|---|---|
@@ -61,7 +76,7 @@ Roles: A holds the remote and the power switch, B types. One command per step. O
 | 9 | Orin A | `sudo ./docker/g1_tool.sh mode release --robot-supported` | `name=''`, `/lowcmd` 0 messages/s, LED solid yellow |
 | 10 | Orin A | `sudo ./docker/g1_tool.sh remote` (press L2+B, then Ctrl-C) | `pressed: L2 + B`, "would STOP" line. **ALL ZEROS or other buttons: stop here** |
 | 11 | Orin A | `sudo ./docker/g1_up.sh live` (type `live`) | "startup check passed", no TRACKING_ABORT |
-| 12 | Orin B | `sudo ./docker/g1_status.sh` | state IDLE, `remote_data: true`, 3 processes running; type `sudo ./docker/exec.sh /ws/docker/release_bridge.sh` without Enter (only usable before step 21) |
+| 12 | Orin B | `sudo ./docker/g1_status.sh` | state IDLE, `remote_data: true`, 3 processes running; type `sudo ./docker/exec.sh /ws/docker/release_bridge.sh` without Enter (does the safe release) |
 | 13 | laptop | `scripts/g1_laptop_up.sh` | RViz opens, control shell prompt |
 | 14 | control | `g1_engage` | success; robot does not move |
 | 15 | remote | press L2+B | arms go limp (push a forearm), bridge logs REMOTE E-STOP, `g1_diag` STOPPED. **If it stays stiff: Ctrl-C twice in Orin A, stop the session** |
@@ -70,22 +85,28 @@ Roles: A holds the remote and the power switch, B types. One command per step. O
 | 18 | control | `g1_engage` | success (wait ~6 s for the heartbeat if refused) |
 | 19 | control | `g1_joint --joint left_shoulder_roll_joint --deg 10 --stay` | arm moves outward only; repeat until measured >= 48 deg (4+ times) |
 | 20 | control | `g1_joint --joint right_shoulder_roll_joint --deg -10 --stay` | repeat until measured <= -27 deg (2+ times) |
-| 21 | control | `g1_pose --arm left --ready` | read plan, `y`; repeat until "from the working posture" with no "run again" (about 7). If REJECTED: stop, more shoulder roll |
-| 22 | control | `g1_pose --arm right --ready` | same (about 5) |
-| 23 | RViz | group `left_arm`, move marker a few cm, **Plan**, inspect, **Execute** (never Plan & Execute) | only the left arm, hand away from the body |
-| 24 | RViz | same for `right_arm` | same |
-| 25 | RViz | group `both_arms`, goal state `ready`, Plan, inspect, Execute | only if 21 and 22 both finished; hands stay in front, far from the body |
-| 26 | remote | press L2+B | arms sink slowly (damping), STOPPED. Instead of `release`, see the warning |
-| 27 | Orin A | `sudo ./docker/g1_down.sh` | all stopped, recorder summary |
-| 28 | laptop | `exit` in the control shell | "launch stopped" |
-| 29 | Orin A | decide: `sudo ./docker/g1_tool.sh mode restore` (never tested) or leave damped and power off | |
+| 21 | control | `g1_gscale 0.0` | accepted |
+| 22 | Orin B | `sudo ./docker/g1_tool.sh gravity` (arms still) | CONSISTENT (no SIGN / MAG). **Otherwise stay at 0.0 and go to 27** |
+| 23 | control | `g1_gscale 0.5` (wait 5 s) | arms rise a little, no jerk |
+| 24 | Orin B | `sudo ./docker/g1_tool.sh gravity` | CONSISTENT. **Otherwise `g1_gscale 0.0`, go to 27** |
+| 25 | control | `g1_gscale 1.0` (wait 5 s) | arms rise to about the commanded angles |
+| 26 | Orin B | `sudo ./docker/g1_tool.sh gravity` | CONSISTENT. **Otherwise `g1_gscale 0.0`** and continue |
+| 27 | control | `g1_pose --arm left --ready` | read plan, `y`; repeat until "from the working posture" with no "run again" (about 7). If REJECTED: stop, more shoulder roll |
+| 28 | control | `g1_pose --arm right --ready` | same (about 5) |
+| 29 | RViz | group `left_arm`, move marker a few cm, **Plan**, inspect, **Execute** (never Plan & Execute) | only the left arm, hand away from the body |
+| 30 | RViz | same for `right_arm` | same |
+| 31 | RViz | group `both_arms`, goal state `ready`, Plan, inspect, Execute | only if 27 and 28 both finished; hands stay in front, far from the body |
+| 32 | end | **A:** press L2+B (arms sink at once, STOPPED). **B:** `g1_release`, `y` (thumb on L2+B) | B: shoulders go out, elbows then yaw then pitch go back, arms sink over 3 s, state IDLE. A hand heading for the body: L2+B |
+| 33 | Orin A | `sudo ./docker/g1_down.sh` | all stopped, recorder summary |
+| 34 | laptop | `exit` in the control shell | "launch stopped" |
+| 35 | Orin A | decide: `sudo ./docker/g1_tool.sh mode restore` (never tested) or leave damped and power off | |
 
-Rehearsed on the laptop with a fake robot that follows commands perfectly (no sag, no contact, no remote hardware): steps 14, 19-22, 25, 26; RViz clicking was not rehearsed. On the real robot the arms sag (about 0.1 rad expected with the shoulders out): tracking abort is 0.25 rad.
+Rehearsed on the laptop with a fake robot that follows commands perfectly (no sag, no contact, no remote hardware): steps 14, 19-20, 27-28, 31 and 33, **with the bridge as of commit 2c7ec00 (old return)**; step 32 B (safe release), the gravity steps 22-26 and RViz clicking were not rehearsed. See "In progress" first. On the real robot the arms sag (about 0.1 rad expected with the shoulders out): tracking abort is 0.25 rad.
 
 ### Abort
 - Any surprise: **L2+B** (once step 10 and 15 passed), else **Ctrl-C twice** in the bridge terminal, or the power switch.
 - Link lost: the bridge holds (LINK_LOST), powered and stiff: L2+B. Do not close its terminal or kill -9.
-- `/ws/docker/release_bridge.sh` returns to the engage pose first: only before `--ready`.
+- `/ws/docker/release_bridge.sh`: the safe release (it moves; not an instant stop).
 
 ## Containers on the Orin
 Our old `erdem_g1` container was removed by our own `docker/stop.sh` (it did `docker rm`; since 5c it only stops, `--rm` removes). The user removed our failed build containers (keen_sammet, wonderful_allen). The three other old containers belong to others: never touch them.

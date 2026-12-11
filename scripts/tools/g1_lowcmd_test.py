@@ -233,9 +233,9 @@ try:
     check("per joint per message step <= 0.001 rad", 0.0005 < step <= 0.001001, f"(max {step:.6f})")
     full = max(c[3][15][0] for c in cmds)
     ramp = [c for c in cmds if 0.0 < c[3][15][0] < full - 1e-3]
-    check("kp ramps down over ~1 s before damping", ramp and 0.85 <= ramp[-1][0] - ramp[0][0] <= 1.3 and max(a[3][15][0] - b[3][15][0] for a, b in zip(ramp, ramp[1:])) < 0.2 * full,
+    check("kp ramps down over ~3 s before damping", ramp and 2.6 <= ramp[-1][0] - ramp[0][0] <= 3.4 and max(a[3][15][0] - b[3][15][0] for a, b in zip(ramp, ramp[1:])) < 0.2 * full,
           f"({(ramp[-1][0] - ramp[0][0]) if ramp else 0:.2f} s)")
-    check("returned to the engage pose before damping", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51)
+    check("returned (RETURNING) before damping", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51)
     k = len(cmds); spin(1.0)
     check("publishing stopped after damping", len(cmds) == k)
 
