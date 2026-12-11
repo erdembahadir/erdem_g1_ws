@@ -19,8 +19,8 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 **Orin deploy state: none of 5c is there.** The last deploy from the laptop wrote `.deployed_commit` = 52ebd55 (2026-12-07 18:30, observer only; no zenoh auth, no command paths). First thing on the Orin: `cat ~/erdem_g1_ws/.deployed_commit`. `docker/stop.sh` / `run.sh` (changed in 5c) have never run on real Docker.
 
 ### Link-loss watchdog and local stop
-- `real.launch.py` publishes `/g1_arm_bridge/heartbeat` at 10 Hz. `engage` needs it. None for 1 s while ACTIVE: LINK_LOST (trajectory aborted, arms hold the measured pose, goals rejected) until it is back AND `engage` is called, or `release`. It holds at full gain; it does not damp.
-- Holding the measured pose lets the arms settle once more by about the sag (no gravity compensation, ~0.07 rad in sim).
+- `real.launch.py` publishes `/g1_arm_bridge/heartbeat` at 10 Hz. `engage` needs it. None for 1 s while ACTIVE: LINK_LOST (trajectory aborted, its joints hold the measured pose, an idle arm keeps its command, goals rejected) until it is back AND `engage` is called, or `release`. It holds at full gain; it does not damp.
+- Holding the measured pose lets the moving arm settle once more by about the sag (no gravity compensation, ~0.07 rad in sim). The idle arm does not move.
 - The heartbeat proves the laptop process and link are alive, not that anyone is watching.
 - After a laptop zenoh restart the heartbeat needs ~6 s to return (full stack on loopback; 2 s with the heartbeat alone).
 - Local stop: `sudo ./docker/exec.sh /ws/docker/release_bridge.sh`. Returns to the engage pose, then damps (not instant). It needs a shell ON the Orin: if Wi-Fi is down, an SSH shell from the laptop is gone too.
@@ -30,7 +30,8 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 2. **How to reach the Orin if Wi-Fi drops** (cable, second machine, keyboard)? Without it the only stops are the remote (unverified) and power.
 3. **Ask the lab how they return the robot to normal mode** (remote sequence or reboot): their code never calls SelectMode, so our `restore` (SelectMode "ai") has never been confirmed on this robot.
 4. ReleaseMode has no precondition in the SDK client or examples; follow the docs: suspended and damping / zero torque.
-5. No gravity compensation at kp 40: sim sag ~0.07 rad, pose-goal tip error up to ~64 mm.
+5. **No gravity compensation at kp 40: pose goals are not accurate enough to be useful** (sim: 35-49 mm off, "5 cm forward" went back and down). With `-p gravity_comp:=true`: 1-3 mm in sim, never run on the real robot. Decide before per-arm goals.
+6. At the real resting pose (bag) the right thumb touches the hip: MoveIt rejects the start state until the shoulders are rolled out (README operator sheet, step 1).
 
 ### Next lab day
 Roles: A holds the remote and the power switch, B types.
@@ -51,7 +52,7 @@ Roles: A holds the remote and the power switch, B types.
    End with **Ctrl-C twice** (damping at once). Do not use `release` here: it moves back to the engage pose. Write the result into this file; then restart from step 1.
 5. Link check, holding still: close `real.launch.py` while engaged: LINK LOST within ~1 s, arms stay. Start it again, engage.
 6. `g1_single_joint_move.py --joint left_elbow_joint --deg 3` (laptop). Then `--deg 5` on a joint of the other arm; shoulder_roll `--stay` if needed for planning.
-7. RViz named states (home, ready), then one pose goal.
+7. Per-arm pose goals: README "Operator sheet" (hands off the hips, `--ready`, then `g1_pose_goal.py` or RViz Plan -> inspect -> Execute).
 8. `release` (returns, damps), Ctrl-C, `g1_motion_switcher.py restore` (robot -> zero torque). Hands later, separately.
 
 ### Abort

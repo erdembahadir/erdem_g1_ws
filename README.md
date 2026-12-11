@@ -240,7 +240,7 @@ Read-only. Run in this order.
 ## Phase 5c: command paths (validated in sim; nothing has moved the real robot)
 Two ways to command the arms, both with `engage` / `release` services, 50 Hz `/g1_arm_bridge/diagnostics`, 0.5 rad/s cap (a faster trajectory is slowed as a whole), URDF clamp, first-point tolerance 0.05 rad, hands disabled, gravity compensation off, `dry_run` variants.
 
-**Path B (first, 5d): `lowcmd`, real profile** - robot SUSPENDED, in debug mode, onboard controller off. `docker/run_bridge_lowcmd.sh dry|live`. All 29 body motors; legs + waist hold the pose captured at engage; gains of unitree_sdk2 `g1_ankle_swing_example.cpp` l.67-82 (ramped 0->1 over 3 s). Release / Ctrl-C: back to the engage pose, then damping (kp 0, kd 1, tau 0) for 1 s. Stale `/lowstate` (50 ms), foreign `/lowcmd`, second Ctrl-C: damping at once. **Link-loss watchdog** (both paths): `engage` needs `/g1_arm_bridge/heartbeat` (10 Hz, started by `real.launch.py`); none for 1 s while ACTIVE aborts the trajectory and holds the measured arm pose until the heartbeat is back and `engage` is called again. Orin-local stop: `docker/release_bridge.sh` (returns, then damps). Live start needs `/lowcmd` SILENT for >= 1.5 s (message flow, as the lab's code does; idle publisher endpoints are ignored) and any foreign message later means damping + exit; `mode_machine` is copied from `/lowstate`. `lowcmd_profile` now defaults to `real`; `sim.launch.py` passes `sim` (old behaviour).
+**Path B (first, 5d): `lowcmd`, real profile** - robot SUSPENDED, in debug mode, onboard controller off. `docker/run_bridge_lowcmd.sh dry|live`. All 29 body motors; legs + waist hold the pose captured at engage; gains of unitree_sdk2 `g1_ankle_swing_example.cpp` l.67-82 (ramped 0->1 over 3 s). Release / Ctrl-C: back to the engage pose, then damping (kp 0, kd 1, tau 0) for 1 s. Stale `/lowstate` (50 ms), foreign `/lowcmd`, second Ctrl-C: damping at once. **Link-loss watchdog** (both paths): `engage` needs `/g1_arm_bridge/heartbeat` (10 Hz, started by `real.launch.py`); none for 1 s while ACTIVE aborts the trajectory (the joints that were moving hold their measured pose, an arm without a trajectory keeps its command) until the heartbeat is back and `engage` is called again. Orin-local stop: `docker/release_bridge.sh` (returns, then damps). Live start needs `/lowcmd` SILENT for >= 1.5 s (message flow, as the lab's code does; idle publisher endpoints are ignored) and any foreign message later means damping + exit; `mode_machine` is copied from `/lowstate`. `lowcmd_profile` now defaults to `real`; `sim.launch.py` passes `sim` (old behaviour).
 
 **Path A (later): `arm_sdk`** - Unitree motion-control mode, standing. `docker/run_bridge_armsdk.sh dry|live`. Motors 12-28, weight in `motor_cmd[29].q`, kp 60 / kd 1.5, CRC (`g1_arm7_sdk_dds_example`). Release: return to engage pose, weight to 0 over 2 s; faults: hold, 3 s. Sim: `run_sim.sh -a 1` emulates the onboard controller. Command mix and required mode: unitreerobotics/xr_teleoperate wiki "Motion".
 
@@ -249,3 +249,46 @@ Two ways to command the arms, both with `engage` / `release` services, 50 Hz `/g
 **Laptop**: in `scripts/g1_shell.sh wifi`: `ros2 launch g1_moveit_config real.launch.py` (RViz + move_group + authenticated zenoh; arm controllers only; planning limited to 0.5 rad/s; contacts inside a hand ignored). Dry-run driver: `scripts/tools/g1_dryrun_goals.py`. Recorder (Orin): `scripts/tools/g1_armsdk_record.py --topic /lowcmd_dryrun`. First motion: `scripts/tools/g1_single_joint_move.py` (`--stay` to roll a shoulder out if MoveIt reports a hand-hip start collision).
 
 **Sim tests**: `run_sim.sh` + `scripts/tools/g1_link_test.py` (watchdog, local stop, killed / frozen zenoh); `scripts/tools/g1_zenoh_dryrun_test.sh` from a normal terminal (dry run over authenticated zenoh); `run_sim.sh` + `scripts/tools/g1_lowcmd_test.py`; `run_sim.sh -a 1` + `scripts/tools/g1_armsdk_test.py` (both inside `g1_shell.sh sim`).
+
+## Operator sheet: move one arm's palm to a pose (real robot, path B)
+Prerequisite: the lab-day steps in HANDOFF.md up to and including the e-stop check. One person on the remote and the power switch, one typing. **Always look at the plan before executing.** Rehearsed in sim only.
+
+**Start**: Orin: `run_zenoh_orin.sh`, `run_bridge_lowcmd.sh live`. Laptop (`scripts/g1_shell.sh wifi`): `ros2 launch g1_moveit_config real.launch.py` (zenoh, heartbeat, RViz with `left_arm`, scaling 0.1), then `ros2 service call /g1_arm_bridge/engage std_srvs/srv/Trigger`. Engaging must not move the robot. Further commands below also run in a `g1_shell.sh wifi` shell.
+
+**1. Hands off the hips.** At rest the right thumb touches the hip (left: 0.5 cm clear), and MoveIt cannot plan from contact. Twice per arm (sim: about 7 cm clearance afterwards):
+
+    python3 scripts/tools/g1_single_joint_move.py --joint left_shoulder_roll_joint --deg 10 --stay
+    python3 scripts/tools/g1_single_joint_move.py --joint right_shoulder_roll_joint --deg -10 --stay
+
+**2. Working posture.** From a hanging, straight arm a 5 cm palm move needs about 1 rad at the elbow. Repeat for each arm until it says "nothing to do" (sim: 4 steps):
+
+    python3 scripts/tools/g1_pose_goal.py --arm left --ready
+
+**3a. By command line**
+
+    python3 scripts/tools/g1_pose_goal.py --arm left  --dxyz 0 0 5                  # cm; pelvis axes: x forward, y left, z up
+    python3 scripts/tools/g1_pose_goal.py --arm right --drpy 0 10 0                 # deg, about pelvis axes; position unchanged
+    python3 scripts/tools/g1_pose_goal.py --arm left  --xyz 0.25 0.28 0.15          # metres, absolute; orientation kept unless --rpy (deg)
+    python3 scripts/tools/g1_pose_goal.py --arm right --dxyz 5 0 0 --repeat-back    # then plan the return to the starting joints, ask again
+
+It prints current and goal pose, the change of each joint, duration and clearance, then asks y/N. `--plan-only` never moves. Check: joint changes small, only the requested arm listed. From the working posture 5 cm was accepted in +-x, +-y and +z; **-z was rejected** (elbow near straight).
+
+**3b. By RViz**: Planning tab, Planning Group = the arm, Start State `<current>`; drag the marker; **Plan**; watch the whole animation (only that arm; no large elbow or shoulder swing; hand stays away from the body); then **Execute**. **Never use Plan & Execute.** Velocity / acceleration scaling stay at 0.10. **RViz enforces none of the limits below** (MoveIt collision checking only, and hand-against-hip_roll is not checked), so use small marker moves or use the tool.
+
+**Limits of `g1_pose_goal.py`** (override only with `--unsafe-limits`)
+
+| Limit | Value |
+|---|---|
+| Palm move from the current pose (also for absolute goals) | 10 cm, 20 deg |
+| Any joint, anywhere along the plan | 0.5 rad |
+| Hand (palm and fingers) to torso / pelvis / waist / head / legs | 5 cm at the goal; the path may not come closer than that (or than it already is) |
+
+The bridge always applies, whatever sends the goal: 0.5 rad/s cap, URDF joint limits, first point within 0.05 rad. At scaling 0.1 motions run at about 0.05 rad/s (5 cm takes 7-20 s).
+
+**Accuracy.** With gravity compensation OFF (default) the arm sags about 0.06 rad below its command and sags again at the start of each motion: in sim the palm missed by 35-49 mm and "5 cm forward" went 2 cm back and 2.5 cm down. With `run_bridge_lowcmd.sh live -p gravity_comp:=true` the error was 1-3 mm in sim. **Gravity compensation has never run on the real robot** (feed-forward torque from the URDF masses): decide and test it separately (dry run first, then holding still, `-p gravity_comp_scale:=0.5`).
+
+**How to abort**
+- Stop this motion, keep holding: **Ctrl-C** in the `g1_pose_goal.py` terminal (tested), or RViz **Stop** (not tested).
+- Return to the engage pose, then damp: `ros2 service call /g1_arm_bridge/release std_srvs/srv/Trigger`, or on the Orin `/ws/docker/release_bridge.sh`. Note: the engage pose has the hands at the hips.
+- Damp at once: **Ctrl-C twice** in the bridge terminal on the Orin. Or the power switch. L2+B only if the e-stop check showed that it works.
+- Link or laptop lost: after 1 s the moving arm stops at its measured pose, the other keeps its command; both stay powered and stiff. Check the robot, then `engage` or `release`.
