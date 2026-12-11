@@ -44,15 +44,18 @@ last = [None]
 n.create_timer(0.1, lambda: diags and diags[-1][1]["state"] != last[0] and (print(f"state {diags[-1][1]['state']} weight {float(diags[-1][1]['weight']):.2f}", flush=True), last.__setitem__(0, diags[-1][1]["state"])))
 
 
-def stop(*_):
-    raise KeyboardInterrupt
+stopping = []
+
+
+def stop(*_):   # only set a flag: an exception raised here can surface inside a message conversion and be swallowed below
+    stopping.append(True)
 
 
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 rx_errors = 0
 try:
-    while rclpy.ok():
+    while rclpy.ok() and not stopping:
         try:
             rclpy.spin_once(n, timeout_sec=0.1)
         except RuntimeError:   # rclpy can fail to convert a sample while its writer disappears: keep what we have and go on

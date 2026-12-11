@@ -37,6 +37,10 @@ if diag.get("dry_run") != "true":
 cur = dict(zip(t.js.name, t.js.position))
 valid, contacts = t.is_valid(cur, "both_arms")
 print(f"current state valid for planning: {valid} {contacts[:4]}")
+end = time.time() + 30   # engage needs the heartbeat (real.launch.py) to have reached the bridge
+while not 0 <= float(diag.get("heartbeat_age_s", -1)) < 0.5 and time.time() < end:
+    spin(0.2)
+print(f"heartbeat age at the bridge: {diag.get('heartbeat_age_s')} s")
 print("engage:", t.call(engage, Trigger.Request()).message)
 if not wait_state("ACTIVE", 8):
     sys.exit(f"not ACTIVE (state {diag.get('state')})")
