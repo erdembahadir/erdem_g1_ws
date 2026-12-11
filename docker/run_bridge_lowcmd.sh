@@ -6,7 +6,9 @@
 #                                          (message flow; idle publisher endpoints are ignored); a later foreign message means damping + exit.
 # Nothing is published until `ros2 service call /g1_arm_bridge/engage std_srvs/srv/Trigger`, which needs the operator heartbeat (started by
 # real.launch.py). Heartbeat lost for 1 s: holds until it returns and engage is called again. Local stop: /ws/docker/release_bridge.sh
-# Hands disabled, gravity compensation off.
+# Hands disabled. Gravity compensation: ARM joints only (the robot hangs by the torso, so the pelvis-fixed model is wrong for the waist, which
+# PD holds), model = the Dex3 URDF, and it starts at scale 0.0 = OFF. While holding still, in another shell of the container:
+#   ros2 param set /g1_arm_bridge gravity_comp_scale 0.5      (ramped over 2 s; compare first with scripts/tools/g1_gravity_check_real.py)
 # Ctrl-C: return to the engage pose, then damping, then exit. Ctrl-C twice: damping at once. Do NOT close the terminal or kill -9: the motors
 # keep the last command they received.
 # Extra arguments are appended to --ros-args. G1_WS_DIR (default /ws) and G1_SKIP_ENV=1 exist for tests on the laptop.
@@ -26,7 +28,8 @@ python3 - "$URDF" "$PARAMS" "$DRY" <<'PY'
 import sys, yaml
 yaml.safe_dump({"/**": {"ros__parameters": {"robot_description": open(sys.argv[1]).read(), "output_mode": "lowcmd", "lowcmd_profile": "real",
                                             "dry_run": sys.argv[3] == "true", "auto_engage": False, "hands_enabled": False,
-                                            "hand_state_source": "topic", "gravity_comp": False}}}, open(sys.argv[2], "w"))
+                                            "hand_state_source": "topic", "gravity_comp": True, "gravity_comp_scale": 0.0,
+                                            "gravity_comp_waist": False, "gravity_model_description": ""}}}, open(sys.argv[2], "w"))
 PY
 BIN="$(ros2 pkg prefix g1_arm_bridge)/lib/g1_arm_bridge/g1_arm_bridge"
 CMD=("$BIN" --ros-args --params-file "$PARAMS" "$@")

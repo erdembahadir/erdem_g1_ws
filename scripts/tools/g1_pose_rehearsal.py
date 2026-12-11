@@ -160,7 +160,7 @@ def moving():
 
 try:
     assert n.count_publishers("/lowcmd") == 0, "something else is publishing /lowcmd"
-    extra = ["-p", "gravity_comp:=true"] if GC else []
+    extra = ["-p", "gravity_comp_scale:=1.0"] if GC else []   # arms only, as on the real robot
     b = start(["bash", f"{WS}/docker/run_bridge_lowcmd.sh", "live", *HANDS, *extra], "bridge.log", stdin="live\n")
     start(["bash", f"{WS}/scripts/run_zenoh_laptop.sh", "--test-orin"], "zenoh_orin.log"); spin(3)
     start(["bash", f"{WS}/scripts/run_zenoh_laptop.sh", "--test-laptop"], "zenoh_laptop.log"); spin(3)

@@ -106,6 +106,7 @@ class G1ArmBridge : public rclcpp::Node {
     gravity_comp_ = declare_parameter<bool>("gravity_comp", false);
     gravity_comp_scale_ = std::clamp(declare_parameter<double>("gravity_comp_scale", 1.0), 0.0, 1.0);
     gravity_comp_waist_ = declare_parameter<bool>("gravity_comp_waist", true);
+    gravity_scale_target_ = gravity_comp_scale_;
     const std::string urdf_xml = declare_parameter<std::string>("robot_description", "");
 
     // Gains from unitree_ros2 example g1_low_level_example.cpp (stage 1): kp 100 for motors 0-12 (legs + waist yaw), 50 for the rest
@@ -193,6 +194,7 @@ class G1ArmBridge : public rclcpp::Node {
         RCLCPP_WARN(get_logger(), "link watchdog is OFF (require_heartbeat false)");
       }
       if (managed_) {
+        param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) { return onSetParameters(ps); });
         using Trigger = std_srvs::srv::Trigger;
         engage_srv_ = create_service<Trigger>("~/engage", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { r->success = engage(r->message); });
         release_srv_ = create_service<Trigger>("~/release", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { release(); r->success = true; r->message = std::string("state ") + stateName(state_); });
@@ -719,6 +721,8 @@ class G1ArmBridge : public rclcpp::Node {
       remaining = std::max(remaining, std::fabs(goal - cmd_[i]));
     }
     if (state_ == ArmState::RETURNING && remaining < 1e-4) startRampOut(2.0);
+    const double gstep = gravity_ramp_rate_ * dt;
+    gravity_comp_scale_ += std::clamp(gravity_scale_target_ - gravity_comp_scale_, -gstep, gstep);
     computeGravityTorque();
     BodyCommand cmd;
     if (arm_sdk_) {
@@ -734,6 +738,7 @@ class G1ArmBridge : public rclcpp::Node {
         cmd.tau[i] = damp ? 0.0 : weight_ * tau_ff_[i];
       }
       out_->publish(cmd);
+      for (int i = 0; i < kNumBody; ++i) applied_[i] = cmd.tau[i] + cmd.kp[i] * (cmd.q[i] - q_[i]) - cmd.kd[i] * dq_[i];
       // the last message stays in effect on the motors after we stop: it is the damping command
       if (damp && (t_now - state_since_).seconds() >= damping_time_) setState(ArmState::IDLE);
     }
@@ -758,6 +763,7 @@ class G1ArmBridge : public rclcpp::Node {
     kv("active_controllers", active);
     kv("foreign_messages", std::to_string(foreign_msgs_));
     kv("heartbeat_age_s", std::to_string(heartbeatAge()));
+    kv("gravity_comp_scale", std::to_string(gravity_comp_ ? gravity_comp_scale_ : 0.0));
     kv("lowstate_age_s", std::to_string(have_state_ ? (now() - last_lowstate_).seconds() : -1.0));
     kv("max_cmd_step_rad", std::to_string(max_cmd_step_));
     double worst = 0.0;
@@ -773,6 +779,28 @@ class G1ArmBridge : public rclcpp::Node {
   }
 
   // ---------------------------------------------------------------- gravity compensation
+  // Runtime change of gravity_comp_scale (managed modes): ramped over kGravityRampSeconds, refused while a trajectory runs.
+  static constexpr double kGravityRampSeconds = 2.0;
+  rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter> &ps) {
+    rcl_interfaces::msg::SetParametersResult res;
+    res.successful = true;
+    double target = gravity_scale_target_;
+    for (const auto &p : ps) {
+      if (p.get_name() == "gravity_comp" || p.get_name() == "gravity_comp_waist") res.reason = p.get_name() + " cannot change at runtime";
+      else if (p.get_name() != "gravity_comp_scale") continue;
+      else if (!gravity_comp_) res.reason = "gravity_comp is false: restart the bridge with it enabled";
+      else if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE || !(p.as_double() >= 0.0 && p.as_double() <= 1.0)) res.reason = "gravity_comp_scale must be a double in [0.0, 1.0] (write 1.0, not 1)";
+      else { for (const auto &c : controllers_) if (c->goal) res.reason = "a trajectory is running: change the scale while holding still"; target = p.as_double(); }
+      if (!res.reason.empty()) { res.successful = false; return res; }
+    }
+    if (target != gravity_scale_target_) {
+      gravity_scale_target_ = target;
+      gravity_ramp_rate_ = std::fabs(target - gravity_comp_scale_) / kGravityRampSeconds;
+      RCLCPP_WARN(get_logger(), "gravity_comp_scale %.2f -> %.2f, ramping over %.0f s", gravity_comp_scale_, target, kGravityRampSeconds);
+    }
+    return res;
+  }
+
   // tau_g = RNEA(q,0,0) (pelvis-fixed model, gravity from the IMU). Applied as feed-forward tau on waist (12-14) and arms (15-28) only.
   void computeGravityTorque() {
     gc_->compute(q_, quat_, tau_g_);
@@ -891,6 +919,7 @@ class G1ArmBridge : public rclcpp::Node {
     track_pub_->publish(tr);
     dev_pub_->publish(dv);
     if (!none_mode_ && ++js_count_ % 10 == 0) {   // 10 Hz: model gravity torque vs the torque the simulator applies, waist + arms
+      if (managed_) gc_->compute(q_, quat_, tau_g_);   // also while released or dry: the model torque at the current pose
       sensor_msgs::msg::JointState gc;
       gc.header.stamp = js.header.stamp;
       for (int i = 12; i < kNumBody; ++i) {
@@ -928,7 +957,8 @@ class G1ArmBridge : public rclcpp::Node {
   std::array<double, kNumBody> hold_q_{};
   std::array<bool, 2> hand_state_seen_{false, false};
   bool gravity_comp_{false}, gravity_comp_waist_{true}, gravity_model_is_robot_{true};
-  double gravity_comp_scale_{1.0};
+  double gravity_comp_scale_{1.0}, gravity_scale_target_{1.0}, gravity_ramp_rate_{0.0};
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
   std::array<double, kNumJoints> eff_{};
   std::array<double, kNumBody> tau_est_{}, tau_g_{}, tau_ff_{}, applied_{};
   std::array<double, 4> quat_{1.0, 0.0, 0.0, 0.0};
