@@ -78,7 +78,7 @@ def generate_launch_description():
                                       "hand_state_source": hss, "hand_state_topic_left": "/lf/dex3/left/state", "hand_state_topic_right": "/lf/dex3/right/state"}])]
         return [Node(package="g1_arm_bridge", executable="g1_arm_bridge", output="screen",
                      parameters=[moveit_config.robot_description,
-                                 {"hand_state_source": hss, "output_mode": LaunchConfiguration("output_mode").perform(context),
+                                 {"lowcmd_profile": "sim", "hand_state_source": hss, "output_mode": LaunchConfiguration("output_mode").perform(context),
                                   # the simulator publishes the Dex3 state on rt/lf/dex3/*/state (the real robot: /dex3/*/state, the bridge default)
                                   "hand_state_topic_left": "/lf/dex3/left/state", "hand_state_topic_right": "/lf/dex3/right/state",
                                   "body_kp": kp, "body_kd": kd,

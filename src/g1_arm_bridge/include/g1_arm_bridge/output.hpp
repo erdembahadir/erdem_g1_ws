@@ -28,7 +28,8 @@ class ArmOutput {
 
 class LowCmdOutput : public ArmOutput {
  public:
-  explicit LowCmdOutput(rclcpp::Node &node) : pub_(node.create_publisher<unitree_hg::msg::LowCmd>("/lowcmd", 10)) {}
+  explicit LowCmdOutput(rclcpp::Node &node, const std::string &topic = "/lowcmd") : pub_(node.create_publisher<unitree_hg::msg::LowCmd>(topic, 10)) {}
+  const rmw_gid_t &gid() const { return pub_->get_gid(); }
   void publish(const BodyCommand &c) override {
     unitree_hg::msg::LowCmd m{};            // value-initialised: motors 29..34 stay all-zero (mode 0, no gains)
     m.mode_pr = 0;                          // PR mode (pitch/roll ankle & waist), as in the unitree_ros2 example

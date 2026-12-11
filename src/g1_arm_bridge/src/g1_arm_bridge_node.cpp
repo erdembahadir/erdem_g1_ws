@@ -10,6 +10,13 @@
 //   WAIT_STATE -> IDLE -> RAMP_IN (weight 0->1, 3 s) -> ACTIVE -> RETURNING (back to the engage pose) -> RAMP_OUT (->0) -> ZERO (0.5 s) -> IDLE
 // Normal release (~/release, first SIGINT/SIGTERM) goes through RETURNING; faults (stale /lowstate, foreign command messages) hold and ramp
 // out over 3 s; a second signal ramps out over 2 s at once.
+//
+// output_mode lowcmd, lowcmd_profile real (default; robot suspended, in debug mode): same engage/release states. RAMP_IN ramps the gains
+// 0->1 at the pose captured at engage (legs + waist keep holding it). Normal release returns to that pose and then DAMPING (kp 0, small kd,
+// tau 0, all 29 motors, >= 0.5 s). Faults (stale /lowstate, foreign /lowcmd) and a second signal go to DAMPING at once. Starts only after
+// /lowcmd has been SILENT for >= 1.5 s (message flow, own messages ignored; idle publisher endpoints do not matter, as in the lab's code);
+// any foreign message later means damping and exit. dry_run publishes /lowcmd_dryrun only and merely logs that it would have refused.
+// lowcmd_profile sim (set by sim.launch.py): the previous behaviour (publishes at once, holds).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -48,9 +55,9 @@ namespace {
 uint8_t dex3Mode(int id, bool timeout = false) {
   return static_cast<uint8_t>((id & 0x0F) | ((0x01 & 0x07) << 4) | ((timeout ? 1 : 0) << 7));
 }
-enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO };
+enum class ArmState { WAIT_STATE, IDLE, RAMP_IN, ACTIVE, RETURNING, RAMP_OUT, ZERO, DAMPING };
 const char *stateName(ArmState s) {
-  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO"};
+  static const char *n[] = {"WAIT_STATE", "IDLE", "RAMP_IN", "ACTIVE", "RETURNING", "RAMP_OUT", "ZERO", "DAMPING"};
   return n[static_cast<int>(s)];
 }
 constexpr int kFirstArmSdkMotor = 12;   // arm_sdk drives waist (12-14) + arms (15-28)
@@ -77,15 +84,19 @@ class G1ArmBridge : public rclcpp::Node {
   G1ArmBridge() : Node("g1_arm_bridge") {
     const auto output_mode = declare_parameter<std::string>("output_mode", "lowcmd");
     arm_sdk_ = output_mode == "arm_sdk";
+    const auto profile = declare_parameter<std::string>("lowcmd_profile", "real");
+    if (profile != "real" && profile != "sim") throw std::runtime_error("lowcmd_profile must be 'real' or 'sim'");
+    real_lowcmd_ = output_mode == "lowcmd" && profile == "real";
+    managed_ = arm_sdk_ || real_lowcmd_;   // engage / release state machine, velocity cap, diagnostics
     hand_state_source_ = declare_parameter<std::string>("hand_state_source", "command_echo");
     hand_kp_ = declare_parameter<double>("hand_kp", 1.5);
     hand_kd_ = declare_parameter<double>("hand_kd", 0.1);
     const double control_rate = declare_parameter<double>("control_rate", 500.0);
     const double hand_rate = declare_parameter<double>("hand_rate", 100.0);
     const double js_rate = declare_parameter<double>("joint_state_rate", 100.0);
-    lowstate_timeout_ = declare_parameter<double>("lowstate_timeout", arm_sdk_ ? 0.05 : 0.1);
-    start_tol_ = declare_parameter<double>("start_tolerance", arm_sdk_ ? 0.05 : 0.1);
-    default_goal_tol_ = declare_parameter<double>("default_goal_tolerance", arm_sdk_ ? 0.1 : 0.03);   // arm_sdk: no gravity comp by default, kp 60 sags
+    lowstate_timeout_ = declare_parameter<double>("lowstate_timeout", managed_ ? 0.05 : 0.1);
+    start_tol_ = declare_parameter<double>("start_tolerance", managed_ ? 0.05 : 0.1);
+    default_goal_tol_ = declare_parameter<double>("default_goal_tolerance", real_lowcmd_ ? 0.15 : (arm_sdk_ ? 0.1 : 0.03));   // no gravity comp by default: kp 40/60 sags
     default_goal_time_tol_ = declare_parameter<double>("default_goal_time_tolerance", 1.0);
     gravity_comp_ = declare_parameter<bool>("gravity_comp", false);
     gravity_comp_scale_ = std::clamp(declare_parameter<double>("gravity_comp_scale", 1.0), 0.0, 1.0);
@@ -96,6 +107,10 @@ class G1ArmBridge : public rclcpp::Node {
     // (waist roll/pitch + arms), kd 1.0 everywhere.
     std::vector<double> kp_def(kNumBody, 50.0), kd_def(kNumBody, 1.0);
     for (int i = 0; i < 13; ++i) kp_def[i] = 100.0;
+    if (real_lowcmd_) {   // unitree_sdk2 example/g1/low_level/g1_ankle_swing_example.cpp lines 67-82
+      kp_def = {60, 60, 60, 100, 40, 40, 60, 60, 60, 100, 40, 40, 60, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40};
+      kd_def = {1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    }
     auto kp = declare_parameter<std::vector<double>>("body_kp", kp_def);
     auto kd = declare_parameter<std::vector<double>>("body_kd", kd_def);
     if (static_cast<int>(kp.size()) != kNumBody || static_cast<int>(kd.size()) != kNumBody)
@@ -105,7 +120,9 @@ class G1ArmBridge : public rclcpp::Node {
     // arm_sdk mode (gains of Unitree's g1_arm7_sdk_dds_example); hands off unless asked for
     dry_run_ = declare_parameter<bool>("dry_run", false);
     auto_engage_ = declare_parameter<bool>("auto_engage", false);
-    hands_enabled_ = declare_parameter<bool>("hands_enabled", !arm_sdk_);
+    hands_enabled_ = declare_parameter<bool>("hands_enabled", !managed_);
+    damping_kd_ = std::clamp(declare_parameter<double>("damping_kd", 1.0), 0.1, 5.0);
+    damping_time_ = std::max(0.5, declare_parameter<double>("damping_time", 1.0));
     const double sdk_kp = declare_parameter<double>("arm_sdk_kp", 60.0), sdk_kd = declare_parameter<double>("arm_sdk_kd", 1.5);
     max_vel_ = std::clamp(declare_parameter<double>("max_joint_velocity", 0.5), 0.01, 0.5);
     max_step_ = std::clamp(declare_parameter<double>("max_joint_step", 0.002), 1e-4, 0.002);
@@ -128,6 +145,7 @@ class G1ArmBridge : public rclcpp::Node {
     // so a second instance that refuses to start never shows up as a publisher and cannot disturb the running one.
     guard_enabled_ = declare_parameter<bool>("single_publisher_guard", true);
     guard_startup_wait_ = declare_parameter<double>("guard_startup_wait", 1.0);
+    lowcmd_silence_ = std::max(1.5, declare_parameter<double>("lowcmd_silence", 1.5));
     guard_period_ = declare_parameter<double>("guard_period", 0.1);
     const std::string gm_xml = declare_parameter<std::string>("gravity_model_description", "");   // empty: use robot_description
     gc_ = std::make_unique<GravityCompensator>(gm_xml.empty() ? urdf_xml : gm_xml);
@@ -160,7 +178,7 @@ class G1ArmBridge : public rclcpp::Node {
       }
       diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("~/diagnostics", 10);
       diag_timer_ = create_wall_timer(20ms, [this] { diagnosticsTick(); });
-      if (arm_sdk_) {
+      if (managed_) {
         using Trigger = std_srvs::srv::Trigger;
         engage_srv_ = create_service<Trigger>("~/engage", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { r->success = engage(r->message); });
         release_srv_ = create_service<Trigger>("~/release", [this](const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> r) { release(); r->success = true; r->message = std::string("state ") + stateName(state_); });
@@ -178,20 +196,24 @@ class G1ArmBridge : public rclcpp::Node {
     } else {
       watchCommandTopics();
       RCLCPP_INFO(get_logger(), "%s: listening %.1f s before creating the command publishers", arm_sdk_ ? "arm_sdk guard (message flow)" : "single-publisher guard", guard_startup_wait_);
-      if (!arm_sdk_ && !guard_enabled_) RCLCPP_WARN(get_logger(), "single_publisher_guard is OFF: only live foreign /lowcmd traffic is still refused");
+      if (real_lowcmd_) RCLCPP_INFO(get_logger(), "lowcmd REAL profile%s: legs/waist hold + arms, max %.2f rad/s, damping kd %.1f for %.1f s on release/fault, hands %s, waiting for ~/engage",
+                                    dry_run_ ? " (DRY RUN: /lowcmd is never published)" : "", max_vel_, damping_kd_, damping_time_, hands_enabled_ ? "ENABLED" : "disabled");
+      if (real_lowcmd_) RCLCPP_INFO(get_logger(), "startup needs %.1f s without any foreign /lowcmd message (after 1 s for discovery)", lowcmd_silence_);
+      else if (!arm_sdk_ && !guard_enabled_) RCLCPP_WARN(get_logger(), "single_publisher_guard is OFF: only live foreign /lowcmd traffic is still refused");
       guard_timer_ = create_wall_timer(50ms, [this] { guardTick(); });
     }
   }
 
   // Called from main for every SIGINT/SIGTERM/SIGHUP. Returns true when the process may exit.
   bool shutdownStep(int signals) {
-    if (!arm_sdk_ || state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE) return true;
+    if (!managed_ || state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE) return true;
     if (signals == 1 && !release_requested_) { release_requested_ = true; RCLCPP_WARN(get_logger(), "signal: releasing (send it again to ramp out at once)"); release(); }
     if (signals >= 2 && !quick_requested_) { quick_requested_ = true; rampOutNow(2.0, "second signal"); }
     return false;
   }
 
   int exitCode() const { return exit_code_; }
+  bool tripDone() const { return trip_exit_ && state_ == ArmState::IDLE; }   // guard trip: exit after the damping phase
 
  private:
   // ---------------------------------------------------------------- setup
@@ -253,7 +275,7 @@ class G1ArmBridge : public rclcpp::Node {
       for (int i = 0; i < kNumBody; ++i) hold_q_[i] = q_[i];  // legs + waist hold this
       for (int i = kFirstArmMotor; i < kNumBody; ++i) target_[i] = q_[i];
       last_tick_ = now();
-      if (arm_sdk_) state_ = ArmState::IDLE;
+      if (managed_) state_ = ArmState::IDLE;
       RCLCPP_INFO(get_logger(), "first /lowstate received (mode_machine=%d): legs/waist hold captured, arms hold their current position", mode_machine_);
       sensor_msgs::msg::JointState hq;
       hq.header.stamp = now();
@@ -278,7 +300,7 @@ class G1ArmBridge : public rclcpp::Node {
   rclcpp_action::GoalResponse onGoal(Controller &c, const FJT::Goal &g) {
     const auto &jt = g.trajectory;
     if (!have_state_ || !activated_ || guard_tripped_) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, no /lowstate yet or publishers not active", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
-    if (arm_sdk_ && state_ != ArmState::ACTIVE) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, state %s (call ~/engage first)", c.name.c_str(), stateName(state_)); return rclcpp_action::GoalResponse::REJECT; }
+    if (managed_ && state_ != ArmState::ACTIVE) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, state %s (call ~/engage first)", c.name.c_str(), stateName(state_)); return rclcpp_action::GoalResponse::REJECT; }
     if (jt.points.empty()) { RCLCPP_ERROR(get_logger(), "%s: goal rejected, empty trajectory", c.name.c_str()); return rclcpp_action::GoalResponse::REJECT; }
     std::vector<int> idx;
     for (const auto &n : jt.joint_names) {
@@ -310,7 +332,7 @@ class G1ArmBridge : public rclcpp::Node {
   }
 
   void onAccepted(Controller &c, std::shared_ptr<GoalHandle> gh) {
-    if (arm_sdk_ && state_ != ArmState::ACTIVE) {   // released between accept and execute
+    if (managed_ && state_ != ArmState::ACTIVE) {   // released between accept and execute
       auto r = std::make_shared<FJT::Result>(); r->error_code = FJT::Result::INVALID_GOAL; r->error_string = "bridge no longer engaged"; gh->abort(r); return;
     }
     c.traj_t = 0.0;
@@ -367,14 +389,14 @@ class G1ArmBridge : public rclcpp::Node {
       return;
     }
     double t = (t_now - c.start).seconds();
-    if (arm_sdk_) {   // advance the trajectory clock only as fast as the velocity cap allows: the path is kept, only slowed
+    if (managed_) {   // advance the trajectory clock only as fast as the velocity cap allows: the path is kept, only slowed
       double ds = std::min(dt, 2.0 * control_period_);
       const double step = std::min(max_vel_ * ds, max_step_);
       for (int it = 0; it < 3; ++it) {
         c.traj.sample(c.traj_t + ds, qs_, dqs_);
         double d = 0.0;
         for (size_t k = 0; k < c.goal_idx.size(); ++k) d = std::max(d, std::fabs(std::clamp(qs_[k], lo_[c.goal_idx[k]], hi_[c.goal_idx[k]]) - cmd_[c.goal_idx[k]]));
-        if (d <= step) break;
+        if (d <= step * 1.02) break;   // tolerance: a rounding excess must not freeze the clock (the per-joint limiter below still caps)
         ds = it < 2 ? ds * step / d : 0.0;
       }
       c.traj_t += ds;
@@ -382,7 +404,7 @@ class G1ArmBridge : public rclcpp::Node {
     }
     c.traj.sample(t, qs_, dqs_);
     bool done_traj = t >= c.traj.duration();
-    if (arm_sdk_ && done_traj)
+    if (managed_ && done_traj)
       for (size_t k = 0; k < c.goal_idx.size(); ++k) done_traj = done_traj && std::fabs(c.final_q[k] - cmd_[c.goal_idx[k]]) < 1e-3;
     for (size_t k = 0; k < c.goal_idx.size(); ++k) {
       const int i = c.goal_idx[k];
@@ -412,9 +434,11 @@ class G1ArmBridge : public rclcpp::Node {
 
   // ---------------------------------------------------------------- single-publisher guard
   const char *armSdkTopic() const { return dry_run_ ? "/arm_sdk_dryrun" : "/arm_sdk"; }
+  const char *lowCmdTopic() const { return dry_run_ && real_lowcmd_ ? "/lowcmd_dryrun" : "/lowcmd"; }
 
   void activatePublishers() {
     if (arm_sdk_) sdk_out_ = std::make_unique<ArmSdkOutput>(*this, armSdkTopic());
+    else if (real_lowcmd_) { auto o = std::make_unique<LowCmdOutput>(*this, lowCmdTopic()); lc_out_ = o.get(); out_ = std::move(o); }
     else out_ = makeOutput(output_mode_, *this);
     if (hands_enabled_) {
       const std::string suffix = dry_run_ ? "_dryrun" : "";
@@ -422,7 +446,7 @@ class G1ArmBridge : public rclcpp::Node {
       hand_pub_[1] = create_publisher<unitree_hg::msg::HandCmd>("/dex3/right/cmd" + suffix, 10);
     }
     activated_ = true;
-    RCLCPP_INFO(get_logger(), "command publisher on %s created%s", arm_sdk_ ? armSdkTopic() : "/lowcmd", hands_enabled_ ? " (+ Dex3 hands)" : " (no Dex3 publishers)");
+    RCLCPP_INFO(get_logger(), "command publisher on %s created%s", arm_sdk_ ? armSdkTopic() : lowCmdTopic(), hands_enabled_ ? " (+ Dex3 hands)" : " (no Dex3 publishers)");
   }
 
   // ---------------------------------------------------------------- command-topic watch (message flow)
@@ -441,6 +465,7 @@ class G1ArmBridge : public rclcpp::Node {
   bool ownGid(const rmw_gid_t &gid) {
     auto same = [&gid](const rmw_gid_t &mine) { return std::memcmp(mine.data, gid.data, RMW_GID_STORAGE_SIZE) == 0; };
     if (sdk_out_ && same(sdk_out_->gid())) return true;
+    if (lc_out_ && same(lc_out_->gid())) return true;
     for (const auto &h : hand_pub_) if (h && same(h->get_gid())) return true;
     return false;
   }
@@ -453,7 +478,17 @@ class G1ArmBridge : public rclcpp::Node {
     if (arm_sdk_) {
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "GUARD: foreign command messages on %s", topic.c_str());
       fault("foreign messages on " + topic);
+    } else if (real_lowcmd_ && !dry_run_) {
+      trip("foreign messages on " + topic);
     }
+  }
+  // real lowcmd: another command source appeared. Damp (if engaged) and then exit with code 2.
+  void trip(const std::string &why) {
+    if (trip_exit_) return;
+    RCLCPP_FATAL(get_logger(), "GUARD TRIP: %s: damping, then exit", why.c_str());
+    trip_exit_ = true;
+    exit_code_ = 2;
+    rampOutNow(0.0, why);
   }
   bool foreignRecently() { return foreign_msgs_ > 0 && (now() - last_foreign_).seconds() < 1.0; }
 
@@ -461,6 +496,7 @@ class G1ArmBridge : public rclcpp::Node {
   // so it is not checked); none -> nothing (informational listing only)
   std::vector<std::string> guardTopics() const {
     if (none_mode_) return {};
+    if (real_lowcmd_ && !hands_enabled_) return {"/lowcmd"};
     return {output_mode_ == "arm_sdk" ? "/arm_sdk" : "/lowcmd", "/dex3/left/cmd", "/dex3/right/cmd"};
   }
   std::string guardTopicsText() const { std::string t; for (const auto &x : guardTopics()) t += (t.empty() ? "" : ", ") + x; return t; }
@@ -507,6 +543,23 @@ class G1ArmBridge : public rclcpp::Node {
     }
     if (!activated_) {
       if ((t_now - guard_start_).seconds() < guard_startup_wait_) return;
+      if (real_lowcmd_) {
+        if (!have_state_ || mode_machine_ == 0) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "waiting for /lowstate with a known mode_machine before creating any publisher");
+          return;
+        }
+        if (foreign_msgs_ > 0) {
+          if (!dry_run_) { guardFatal({"/lowcmd: " + std::to_string(foreign_msgs_) + " foreign messages received"}, "/lowcmd is not silent (the onboard controller or another source is writing): enter debug mode first"); return; }
+          RCLCPP_WARN(get_logger(), "DRY RUN override: starting although /lowcmd carries %lu foreign messages; LIVE mode WOULD REFUSE", foreign_msgs_);
+        } else {
+          // silence is only meaningful once discovery has had time to match a writer: 1 s + the silent window
+          if ((t_now - guard_start_).seconds() < guard_startup_wait_ + lowcmd_silence_) return;
+          RCLCPP_INFO(get_logger(), "startup check passed: /lowcmd silent for >= %.1f s (%zu idle publisher endpoint(s)), mode_machine %d", lowcmd_silence_, count_publishers("/lowcmd"), mode_machine_);
+        }
+        activatePublishers();
+        last_guard_check_ = t_now;
+        return;
+      }
       if (foreign_msgs_ > 0) {   // unconditional, also with single_publisher_guard off
         guardFatal({foreign_topic_ + ": " + std::to_string(foreign_msgs_) + " foreign messages received"}, "live command traffic at startup");
         return;
@@ -527,6 +580,7 @@ class G1ArmBridge : public rclcpp::Node {
       if (n > own) RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "%zu foreign publisher endpoint(s) on /arm_sdk, silent so far (%lu messages): continuing", n - own, foreign_msgs_);
       return;
     }
+    if (real_lowcmd_) return;   // message flow only: a foreign message trips in onCommandMessage
     if (!guard_enabled_) return;
     const auto others = otherPublishers();
     if (!others.empty()) guardFatal(others, "a second publisher appeared while running");
@@ -546,9 +600,10 @@ class G1ArmBridge : public rclcpp::Node {
   bool engage(std::string &msg) {
     if (!activated_ || state_ != ArmState::IDLE) msg = std::string("not ready: state ") + stateName(state_) + (activated_ ? "" : ", publisher not created yet");
     else if ((now() - last_lowstate_).seconds() > lowstate_timeout_) msg = "/lowstate is stale";
-    else if (foreignRecently()) msg = "foreign command messages on " + foreign_topic_;
+    else if (foreignRecently() && !(real_lowcmd_ && dry_run_)) msg = "foreign command messages on " + foreign_topic_;
+    else if (trip_exit_) msg = "guard tripped";
     else {
-      for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) engage_q_[i] = target_[i] = cmd_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
+      for (int i = firstManaged(); i < kNumBody; ++i) engage_q_[i] = target_[i] = cmd_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
       weight_ = 0.0;
       release_requested_ = quick_requested_ = false;
       last_tick_ = now();
@@ -559,15 +614,18 @@ class G1ArmBridge : public rclcpp::Node {
     RCLCPP_WARN(get_logger(), "engage refused: %s", msg.c_str());
     return false;
   }
+  int firstManaged() const { return arm_sdk_ ? kFirstArmSdkMotor : 0; }
   void startRampOut(double seconds) {
+    if (real_lowcmd_) { weight_ = 0.0; setState(ArmState::DAMPING); return; }
     ramp_rate_ = std::max(weight_, 1e-3) / seconds;
     setState(ArmState::RAMP_OUT);
   }
   void rampOutNow(double seconds, const std::string &why) {
-    if (state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE || state_ == ArmState::ZERO) return;
+    if (state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE || state_ == ArmState::ZERO || state_ == ArmState::DAMPING) return;
     abortGoals(why);
-    for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) target_[i] = cmd_[i];   // hold
-    RCLCPP_WARN(get_logger(), "ramping out in %.1f s, holding the current command: %s", seconds, why.c_str());
+    for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = cmd_[i];   // hold
+    if (real_lowcmd_) RCLCPP_WARN(get_logger(), "DAMPING now: %s", why.c_str());
+    else RCLCPP_WARN(get_logger(), "ramping out in %.1f s, holding the current command: %s", seconds, why.c_str());
     startRampOut(seconds);
   }
   void fault(const std::string &why) {
@@ -575,13 +633,14 @@ class G1ArmBridge : public rclcpp::Node {
   }
   void release() {
     if (state_ == ArmState::RAMP_IN) { rampOutNow(2.0, "release during ramp-in"); return; }
+    if ((state_ == ArmState::ACTIVE || state_ == ArmState::RETURNING) && (now() - last_lowstate_).seconds() > lowstate_timeout_) { fault("release with stale /lowstate: no return move"); return; }
     if (state_ != ArmState::ACTIVE) return;
     abortGoals("release");
-    for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) target_[i] = engage_q_[i];
+    for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = engage_q_[i];
     setState(ArmState::RETURNING);
   }
 
-  void armSdkTick() {
+  void managedTick() {
     if (!have_state_ || !activated_ || guard_tripped_) return;
     const auto t_now = now();
     const double dt = std::clamp((t_now - last_tick_).seconds(), 0.0, 0.01);
@@ -610,7 +669,7 @@ class G1ArmBridge : public rclcpp::Node {
     // safety layer on the command stream, independent of the planner: velocity cap, max step, URDF limits
     const double step = std::min(max_vel_ * std::min(dt, 2.0 * control_period_), max_step_);
     double remaining = 0.0;
-    for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) {
+    for (int i = firstManaged(); i < kNumBody; ++i) {
       const double goal = std::clamp(target_[i], lo_[i], hi_[i]);
       const double d = std::clamp(goal - cmd_[i], -step, step);
       cmd_[i] += d;
@@ -620,8 +679,22 @@ class G1ArmBridge : public rclcpp::Node {
     if (state_ == ArmState::RETURNING && remaining < 1e-4) startRampOut(2.0);
     computeGravityTorque();
     BodyCommand cmd;
-    for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) { cmd.q[i] = cmd_[i]; cmd.kp[i] = kp_[i]; cmd.kd[i] = kd_[i]; cmd.tau[i] = tau_ff_[i]; }
-    sdk_out_->publish(cmd, weight_);
+    if (arm_sdk_) {
+      for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) { cmd.q[i] = cmd_[i]; cmd.kp[i] = kp_[i]; cmd.kd[i] = kd_[i]; cmd.tau[i] = tau_ff_[i]; }
+      sdk_out_->publish(cmd, weight_);
+    } else {
+      cmd.mode_machine = mode_machine_;   // must match /lowstate or the motors ignore the command
+      const bool damp = state_ == ArmState::DAMPING;
+      for (int i = 0; i < kNumBody; ++i) {
+        cmd.q[i] = damp ? q_[i] : cmd_[i];
+        cmd.kp[i] = damp ? 0.0 : weight_ * kp_[i];
+        cmd.kd[i] = damp ? damping_kd_ : damping_kd_ + weight_ * (kd_[i] - damping_kd_);
+        cmd.tau[i] = damp ? 0.0 : weight_ * tau_ff_[i];
+      }
+      out_->publish(cmd);
+      // the last message stays in effect on the motors after we stop: it is the damping command
+      if (damp && (t_now - state_since_).seconds() >= damping_time_) setState(ArmState::IDLE);
+    }
     if (hand_state_source_ == "command_echo")
       for (int i = kNumBody; i < kNumJoints; ++i) q_[i] = target_[i];
     if (state_ == ArmState::ZERO && (t_now - state_since_).seconds() >= 0.5) { weight_ = 0.0; setState(ArmState::IDLE); }
@@ -633,7 +706,7 @@ class G1ArmBridge : public rclcpp::Node {
     diagnostic_msgs::msg::DiagnosticStatus st;
     st.name = "g1_arm_bridge";
     auto kv = [&st](const std::string &k, const std::string &v) { diagnostic_msgs::msg::KeyValue p; p.key = k; p.value = v; st.values.push_back(p); };
-    st.message = arm_sdk_ ? stateName(state_) : "lowcmd";
+    st.message = managed_ ? stateName(state_) : "lowcmd_sim";
     kv("state", st.message);
     kv("weight", std::to_string(weight_));
     kv("dry_run", dry_run_ ? "true" : "false");
@@ -645,8 +718,8 @@ class G1ArmBridge : public rclcpp::Node {
     kv("lowstate_age_s", std::to_string(have_state_ ? (now() - last_lowstate_).seconds() : -1.0));
     kv("max_cmd_step_rad", std::to_string(max_cmd_step_));
     double worst = 0.0;
-    for (int i = kFirstArmSdkMotor; i < kNumBody; ++i) {
-      const double ref = arm_sdk_ ? (state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE ? q_[i] : cmd_[i]) : (isBodyArm(i) ? target_[i] : hold_q_[i]);
+    for (int i = real_lowcmd_ ? 0 : kFirstArmSdkMotor; i < kNumBody; ++i) {
+      const double ref = managed_ ? (state_ == ArmState::IDLE || state_ == ArmState::WAIT_STATE ? q_[i] : cmd_[i]) : (isBodyArm(i) ? target_[i] : hold_q_[i]);
       const double e = std::fabs(ref - q_[i]);
       worst = std::max(worst, e);
       kv("err/" + jointName(i), std::to_string(e));
@@ -691,7 +764,7 @@ class G1ArmBridge : public rclcpp::Node {
 
   // ---------------------------------------------------------------- timers
   void controlTick() {
-    if (arm_sdk_) { armSdkTick(); return; }
+    if (managed_) { managedTick(); return; }
     if (!have_state_) return;  // never publish before the first lowstate
     if (!activated_ || guard_tripped_) return;   // guard not passed yet / tripped: no state machine, no publishing
     const auto t_now = now();
@@ -785,6 +858,9 @@ class G1ArmBridge : public rclcpp::Node {
   }
 
   // ---------------------------------------------------------------- data
+  bool real_lowcmd_{false}, managed_{false}, trip_exit_{false};
+  double damping_kd_{1.0}, damping_time_{1.0}, lowcmd_silence_{1.5};
+  LowCmdOutput *lc_out_{nullptr};
   bool arm_sdk_{false}, dry_run_{false}, auto_engage_{false}, auto_engaged_{false}, hands_enabled_{true}, release_requested_{false}, quick_requested_{false};
   ArmState state_{ArmState::WAIT_STATE};
   double weight_{0.0}, ramp_rate_{0.5}, max_vel_{0.5}, max_step_{0.002}, control_period_{0.002}, max_cmd_step_{0.0};
@@ -845,7 +921,7 @@ int main(int argc, char **argv) {
     auto node = std::make_shared<G1ArmBridge>();
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(node);
-    while (rclcpp::ok() && !(g_signals > 0 && node->shutdownStep(g_signals))) exec.spin_once(20ms);
+    while (rclcpp::ok() && !node->tripDone() && !(g_signals > 0 && node->shutdownStep(g_signals))) exec.spin_once(20ms);
     code = node->exitCode();
   } catch (const std::exception &e) {
     RCLCPP_FATAL(rclcpp::get_logger("g1_arm_bridge"), "%s", e.what());
