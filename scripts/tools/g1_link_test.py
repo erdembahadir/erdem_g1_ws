@@ -176,6 +176,7 @@ def lost(label, action):
     check(f"{label}: long goal accepted", h.accepted)
     result = h.get_result_async()
     spin(1.5)
+    before = list(cmds[-1][2])
     cmds.clear(); t0 = time.time(); action()
     ok = wait_state("LINK_LOST", 4)
     dt, at_loss = time.time() - t0, list(meas)
@@ -183,11 +184,12 @@ def lost(label, action):
     rclpy.spin_until_future_complete(n, result, timeout_sec=5)
     check(f"{label}: active trajectory aborted", result.done() and "heartbeat" in result.result().result.error_string)
     spin(1.0); cmds.clear(); spin(1.5)
-    arm = range(15, 29)
-    err = max(abs(cmds[-1][2][i] - at_loss[i]) for i in arm)
+    err = max(abs(cmds[-1][2][i] - at_loss[i]) for i in range(15, 22))   # the left arm was moving
+    idle = max(abs(c[2][i] - before[i]) for c in cmds for i in range(22, 29))
     drift = max(abs(c[2][i] - cmds[0][2][i]) for c in cmds for i in range(29))
     check(f"{label}: holds the pose measured at the loss, still publishing at full gain", err < 0.03 and drift < 1e-6 and cmds[-1][1] == 40.0,
           f"(diff {err:.4f} rad, drift {drift:.6f})")
+    check(f"{label}: command of the idle arm unchanged", idle < 1e-6, f"({idle:.6f} rad)")
     check(f"{label}: new goal rejected", not goal(0.05, wait=False)[0])
 
 

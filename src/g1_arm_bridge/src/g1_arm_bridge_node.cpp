@@ -19,8 +19,8 @@
 // lowcmd_profile sim (set by sim.launch.py): the previous behaviour (publishes at once, holds).
 //
 // Link-loss watchdog (arm_sdk and real lowcmd, parameter require_heartbeat, default true): the operator side publishes ~/heartbeat at 10 Hz.
-// engage needs a fresh one. In ACTIVE, none for heartbeat_timeout (1 s) -> LINK_LOST: goals aborted, the arms hold the pose measured at that
-// moment, new goals rejected. Stays there until the heartbeat is back AND ~/engage is called (-> ACTIVE), or ~/release (-> RETURNING).
+// engage needs a fresh one. In ACTIVE, none for heartbeat_timeout (1 s) -> LINK_LOST: goals aborted, the joints of an aborted trajectory hold
+// the pose measured at that moment (an arm without one keeps its command, so it does not move), new goals rejected. Stays there until the heartbeat is back AND ~/engage is called (-> ACTIVE), or ~/release (-> RETURNING).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -614,11 +614,16 @@ class G1ArmBridge : public rclcpp::Node {
   }
   double heartbeatAge() const { return heartbeat_seen_ ? std::chrono::duration<double>(std::chrono::steady_clock::now() - last_heartbeat_).count() : -1.0; }
   bool heartbeatFresh() const { return !require_heartbeat_ || (heartbeat_seen_ && heartbeatAge() <= heartbeat_timeout_); }
-  // arms only: legs and waist keep their hold reference (their measured pose includes the sag under load)
+  // Only joints that were moving go to the measured pose. Everything else keeps its command: re-targeting a still arm (or the legs and waist)
+  // to its measured pose, which includes the sag under load, would move it by that sag again.
   void linkLost() {
-    RCLCPP_ERROR(get_logger(), "LINK LOST: no operator heartbeat for %.2f s: trajectory aborted, holding the measured pose, goals rejected", heartbeatAge());
+    RCLCPP_ERROR(get_logger(), "LINK LOST: no operator heartbeat for %.2f s: trajectory aborted, its joints hold the measured pose, goals rejected", heartbeatAge());
+    for (int i = kFirstArmMotor; i < kNumBody; ++i) target_[i] = cmd_[i];
+    for (const auto &c : controllers_)
+      if (c->goal)
+        for (int i : c->goal_idx)
+          if (isBodyArm(i)) target_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
     abortGoals("operator heartbeat lost");
-    for (int i = kFirstArmMotor; i < kNumBody; ++i) target_[i] = std::clamp(q_[i], lo_[i], hi_[i]);
     setState(ArmState::LINK_LOST);
   }
   bool engage(std::string &msg) {
