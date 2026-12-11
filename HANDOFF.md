@@ -14,6 +14,11 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 - Orin `~/erdem_g1_ws`: deployed from 52ebd55 (later commits are docs only, see `.deployed_commit`). Image `erdem_g1:jazzy` includes the zenoh bridge; workspace built. Build containers there cannot reach github.com:443, hence `docker/vendor/` (do not change the Orin's Docker networking).
 
 ## Phase 5c (branch wip/5c-armsdk): Part A done, Part B (real dry run) pending
+### Plan (agreed 2026-12-11)
+- **Today: path B only.** Robot suspended on the gantry, debug mode, our lowcmd bridge, arms only.
+- **Later lab day: path A** (standing, Unitree balance, `arm_sdk` for arms + waist), once the lab's standing procedure is known.
+- **Long term:** whole-body control with our own balance (RL / WBC).
+
 Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), path B (lowcmd real profile), path A (arm_sdk), `engage` / `release` / `diagnostics`, link-loss watchdog, Orin-local stop (README "Phase 5c"). Nothing of 5c has run on the real robot.
 
 **Orin deploy state: none of 5c is there.** The last deploy from the laptop wrote `.deployed_commit` = 52ebd55 (2026-12-07 18:30, observer only; no zenoh auth, no command paths). First thing on the Orin: `cat ~/erdem_g1_ws/.deployed_commit`. `docker/stop.sh` / `run.sh` (changed in 5c) have never run on real Docker.
@@ -30,7 +35,7 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 2. **How to reach the Orin if Wi-Fi drops** (cable, second machine, keyboard)? Without it the only stops are the remote (unverified) and power.
 3. **Ask the lab how they return the robot to normal mode** (remote sequence or reboot): their code never calls SelectMode, so our `restore` (SelectMode "ai") has never been confirmed on this robot.
 4. ReleaseMode has no precondition in the SDK client or examples; follow the docs: suspended and damping / zero torque.
-5. **No gravity compensation at kp 40: pose goals are not accurate enough to be useful** (sim: 35-49 mm off, "5 cm forward" went back and down). With `-p gravity_comp:=true`: 1-3 mm in sim, never run on the real robot. Decide before per-arm goals.
+5. **Gravity compensation (decided 2026-12-11: yes, staged).** Arm joints only (the robot hangs by the torso: the pelvis-fixed model is wrong for the waist, PD holds it), model = the Dex3 URDF. `run_bridge_lowcmd.sh` starts it at `gravity_comp_scale` 0.0 = off; change at runtime on the Orin (ramped 2 s, refused during a trajectory). Without it pose goals miss by 35-49 mm in sim; with it 1-3 mm. Never run on the real robot.
 6. At the real resting pose (bag) the right thumb touches the hip: MoveIt rejects the start state until the shoulders are rolled out (README operator sheet, step 1).
 
 ### Next lab day
@@ -40,7 +45,7 @@ Roles: A holds the remote and the power switch, B types.
 
 **Deploy**: open the SSH master socket `~/.ssh/g1-orin.sock`; `scripts/deploy_orin.sh`, check the list, `--go`. Orin: `sudo ./docker/run.sh`, `sudo ./docker/exec.sh`, `/ws/docker/build_ws.sh`.
 
-**Part B, dry run (robot does not move)**: Orin shells: `run_zenoh_orin.sh`; `run_bridge_lowcmd.sh dry`; `g1_armsdk_record.py --topic /lowcmd_dryrun`. Laptop (`scripts/g1_shell.sh wifi`): `ros2 launch g1_moveit_config real.launch.py`, then `python3 scripts/tools/g1_dryrun_goals.py`. Also close the launch once while engaged: the bridge must log LINK LOST. Review the recording; stop the dry bridge.
+**Part B, dry run (robot does not move)**: Orin shells: `run_zenoh_orin.sh`; `run_bridge_lowcmd.sh dry`; `g1_armsdk_record.py --topic /lowcmd_dryrun`. Laptop (`scripts/g1_shell.sh wifi`): `ros2 launch g1_moveit_config real.launch.py`, then `python3 scripts/tools/g1_dryrun_goals.py`. Log the model gravity torques at the resting pose: `python3 /ws/scripts/tools/g1_gravity_check_real.py --model-only | tee /ws/bags/tau_g_resting.txt`. Also close the launch once while engaged: the bridge must log LINK LOST. Review the recording; stop the dry bridge.
 
 **Live.** Robot suspended, damping (L2+B), area clear. Keep one Orin shell ready with `/ws/docker/release_bridge.sh` typed.
 1. Orin: `g1_motion_switcher.py check`, then `release --robot-supported`. LED / mode per docs; the tool shows /lowcmd 0 messages/s.
@@ -51,9 +56,10 @@ Roles: A holds the remote and the power switch, B types.
    - viscous or limp = the remote overrides. Note whether it stays so while we keep publishing (wait 10 s).
    End with **Ctrl-C twice** (damping at once). Do not use `release` here: it moves back to the engage pose. Write the result into this file; then restart from step 1.
 5. Link check, holding still: close `real.launch.py` while engaged: LINK LOST within ~1 s, arms stay. Start it again, engage.
-6. `g1_single_joint_move.py --joint left_elbow_joint --deg 3` (laptop). Then `--deg 5` on a joint of the other arm; shoulder_roll `--stay` if needed for planning.
-7. Per-arm pose goals: README "Operator sheet" (hands off the hips, `--ready`, then `g1_pose_goal.py` or RViz Plan -> inspect -> Execute).
-8. `release` (returns, damps), Ctrl-C, `g1_motion_switcher.py restore` (robot -> zero torque). Hands later, separately.
+6. **First motions, gravity comp still OFF, single joints only:** `g1_single_joint_move.py --joint left_elbow_joint --deg 3`, then `--deg 5` on a joint of the other arm.
+7. **Gravity check, holding still** (Orin shell): `python3 /ws/scripts/tools/g1_gravity_check_real.py` at scale 0.0 (the motors supply gravity through PD; costs nothing). If CONSISTENT: `ros2 param set /g1_arm_bridge gravity_comp_scale 0.5`, wait 3 s, run it again. **Only if CONSISTENT** (no SIGN / MAG): `... gravity_comp_scale 1.0`, run it once more. Otherwise set 0.0 and stop here. Hands near the hips add contact force and the hanging torques are small, so repeat the check after `--ready` (step 8).
+8. Per-arm pose goals, README "Operator sheet": shoulders out, `--ready`, gravity check again, then 5 cm goals with `g1_pose_goal.py`.
+9. `release` (returns, damps), Ctrl-C, `g1_motion_switcher.py restore` (robot -> zero torque). Hands later, separately.
 
 ### Abort
 - Surprising motion: **Ctrl-C twice** in the bridge terminal (damping), or the power switch. L2+B only if step 4 showed it works.
