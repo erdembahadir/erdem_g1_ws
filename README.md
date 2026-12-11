@@ -285,7 +285,7 @@ It prints current and goal pose, the change of each joint, duration and clearanc
 
 The bridge always applies, whatever sends the goal: 0.5 rad/s cap, URDF joint limits, first point within 0.05 rad. At scaling 0.1 motions run at about 0.05 rad/s (5 cm takes 7-20 s).
 
-**Gravity compensation and accuracy.** The bridge starts with it OFF (`gravity_comp_scale` 0.0): the arm sags about 0.06 rad and again at the start of each motion (sim: 35-49 mm miss, "5 cm forward" went 2 cm back and 2.5 cm down). At scale 1.0 the miss was 1-3 mm in sim. It acts on the ARM joints only (the robot hangs by the torso, so the pelvis-fixed model is wrong for the waist). **Staged on the real robot; never run there yet.** Order: single-joint moves with it off; then, holding still, on the Orin:
+**Gravity compensation and accuracy.** The bridge starts with it OFF (`gravity_comp_scale` 0.0): the arm sags about 0.06 rad and again at the start of each motion (sim: 35-49 mm miss, "5 cm forward" went 2 cm back and 2.5 cm down). At scale 1.0, arms only, the miss was 1.0-4.5 mm and 0.4-1.1 deg in sim. It acts on the ARM joints only (the robot hangs by the torso, so the pelvis-fixed model is wrong for the waist). **Staged on the real robot; never run there yet.** Order: single-joint moves with it off; then, holding still, on the Orin:
 
     python3 /ws/scripts/tools/g1_gravity_check_real.py            # model tau_g vs measured tau_est per arm joint, at the current scale
     ros2 param set /g1_arm_bridge gravity_comp_scale 0.5          # ramped over 2 s; refused while a trajectory runs; write 1.0, not 1
