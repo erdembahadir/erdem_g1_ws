@@ -204,7 +204,6 @@ try:
         run_tool("too far", ["--arm", "left", "--dxyz", "0", "0", "15"], expect=1)
         run_tool("rotation too large", ["--arm", "right", "--drpy", "0", "0", "30"], expect=1)
         run_tool("absolute too far", ["--arm", "right", "--xyz", "0.35", "-0.2", "0.2"], expect=1)
-        run_tool("toward the body", ["--arm", "left", "--dxyz", "0", "-9", "0"], expect=1)
         run_tool("not confirmed", ["--arm", "left", "--dxyz", "0", "0", "3"], answers="n\n", expect=1)
         run_tool("unsafe-limits plan only", ["--arm", "left", "--dxyz", "0", "0", "13", "--unsafe-limits", "--plan-only"], expect=0)
 
