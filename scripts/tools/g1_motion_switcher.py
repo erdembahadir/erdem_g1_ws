@@ -3,6 +3,7 @@
 calls it automatically. Run inside the Orin container (or a g1 shell for tests):
     python3 g1_motion_switcher.py silence                    only count /lowcmd publishers and messages/s: sends NOTHING (also verifies debug mode
                                                              entered with the remote)
+    python3 g1_motion_switcher.py status                     /lowcmd rate and CheckMode, no prompt (read-only; used by docker/g1_status.sh)
     python3 g1_motion_switcher.py check                      which motion mode is active (changes nothing on the robot)
     python3 g1_motion_switcher.py release --robot-supported  ReleaseMode = debug / "developer" mode. The onboard controller STOPS HOLDING THE ROBOT:
                                                              it must be fully supported (gantry), people clear.
@@ -86,16 +87,18 @@ class Switcher:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["silence", "check", "release", "restore"])
+    ap.add_argument("command", choices=["silence", "status", "check", "release", "restore"])
     ap.add_argument("--robot-supported", action="store_true", help="required for release: the robot hangs on the gantry / is fully supported")
     a = ap.parse_args()
     if a.command == "release" and not a.robot_supported:
         ap.error("release requires --robot-supported")
-    if a.command == "silence":
+    if a.command in ("silence", "status"):
         rclpy.init()
         s = Switcher()
         s.spin(2.0)
         s.lowcmd("now")
+        if a.command == "status":
+            s.check()   # read-only; exits with a message if the service does not answer
         return
     if not sys.stdin.isatty():
         sys.exit("run this by hand in a terminal (it asks for confirmation)")

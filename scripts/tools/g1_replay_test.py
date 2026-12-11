@@ -141,8 +141,8 @@ def wait_exit(p, timeout=20):
 
 
 
-def player(log):
-    return start(["ros2", "bag", "play", "--disable-keyboard-controls", BAG], log)
+def player(log, offset=0.0):   # the recording holds a real L2+B press at 27.75 s: only the e-stop case may play across it
+    return start(["ros2", "bag", "play", "--disable-keyboard-controls", "--start-offset", str(offset), BAG], log)
 
 
 meas, rx = {}, []
@@ -216,6 +216,7 @@ try:
           and max(abs(a - b) for a, b in zip([c for c in cmds if not damping(c)][-1][2], q_engage)) < 0.02)
 
     print("== Ctrl-C while engaged: damping on exit")
+    stop(p); p = player("rp_play_sigint.log"); spin(3.0)   # from the start again
     engage_ok("sigint"); cmds.clear(); os.killpg(b.pid, signal.SIGINT)
     code = wait_exit(b)
     check("damping then exit 0", code == 0 and cmds and damping(cmds[-1]) and damp_span() >= 0.5, f"(exit {code}, {damp_span():.2f} s)")
@@ -228,6 +229,15 @@ try:
     hist.clear(); cmds.clear(); os.killpg(p.pid, signal.SIGINT)
     check("DAMPING and IDLE", wait_state("IDLE", 8) and any(s == "DAMPING" for _, s, _ in hist) and not any(s == "RETURNING" for _, s, _ in hist) and damping(cmds[-1]),
           f"(damping {damp_span():.2f} s)")
+    stop(b)
+
+    print("== the recorded REAL L2+B press (bag t = 27.75 s) stops the bridge")
+    spin(1.0)
+    b = bridge("rp_bridge3.log"); p = player("rp_play3.log", offset=17.0)
+    wait_state("IDLE", 15); spin(3.5); engage_ok("estop"); cmds.clear()
+    check("STOPPED by the recorded press", wait_state("STOPPED", 15))
+    spin(1.5)
+    check("only damping after it", bool(cmds) and damping(cmds[-1]) and 0.5 <= damp_span() <= 1.3, f"(damping {damp_span():.2f} s)")
 finally:
     for pr in procs:
         stop(pr)

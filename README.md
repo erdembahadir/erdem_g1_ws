@@ -250,17 +250,34 @@ Two ways to command the arms, both with `engage` / `release` services, 50 Hz `/g
 
 **Sim tests**: `run_sim.sh` + `scripts/tools/g1_link_test.py` (watchdog, local stop, killed / frozen zenoh); `scripts/tools/g1_zenoh_dryrun_test.sh` from a normal terminal (dry run over authenticated zenoh); `run_sim.sh` + `scripts/tools/g1_lowcmd_test.py`; `run_sim.sh -a 1` + `scripts/tools/g1_armsdk_test.py` (both inside `g1_shell.sh sim`).
 
+## Remote e-stop and one-command session
+**Remote e-stop (in `g1_arm_bridge`).** In debug mode the remote's own L2+B does **nothing** while our `/lowcmd` stream runs (verified on the real robot 2026-12-11). The bridge therefore reads the remote itself from `/lowstate.wireless_remote` (layout: unitree_sdk2 `example/g1/low_level/gamepad.hpp` l.35-38, bit order l.14-29: byte 2 bit 5 = L2, byte 3 bit 1 = B). L2+B on 2 consecutive samples: damping at once (kp 0, tau 0, kd 8 arms / 1 legs and waist) for 1 s, state `STOPPED`, goals aborted, `engage` / `release` refused, nothing published until the bridge is restarted (`g1_down.sh`, `g1_up.sh`). Every output mode (arm_sdk: if not engaged it only latches). **It only works while the bridge runs and the remote data reaches `/lowstate`**: check first with `g1_remote_monitor.py`; diagnostics `remote_data` false = it cannot see the remote. The bit layout is confirmed on real data: the recording `bags/2026-12-07_idle_handmove` holds a real L2+B press (bytes `55 51 20 02`), and `g1_replay_test.py` checks that it stops the bridge. The e-stop has not yet been run on the real robot. Test: `scripts/tools/g1_estop_test.py` (fake robot, no simulator).
+
+**Orin** (host, `~/erdem_g1_ws`, one sudo each):
+
+| Command | Does |
+|---|---|
+| `sudo ./docker/g1_tool.sh mode check` / `mode release --robot-supported` | motion switcher (y/N) |
+| `sudo ./docker/g1_tool.sh remote` | read-only remote button monitor |
+| `sudo ./docker/g1_up.sh dry\|live` | starts container, zenoh and recorder (detached, `logs/`), checks `/lowcmd` silence (live), bridge in the foreground; refuses if already running |
+| `sudo ./docker/g1_status.sh` | mode, `/lowcmd` rate, processes, bridge state, heartbeat, gravity scale, zenoh peers, last log lines |
+| `sudo ./docker/g1_down.sh` | bridge (normal release path: asks first unless it is IDLE or STOPPED), recorder, zenoh; never SIGKILLs the bridge |
+
+**Laptop**: `scripts/g1_laptop_up.sh` starts `real.launch.py` (log in `logs/`) and leaves one control shell: `g1_engage`, `g1_release`, `g1_diag`, `g1_pose`, `g1_joint`, `g1_gscale <x>`, `g1_mode <cmd>` (over the SSH master socket), `g1_help`. Leaving it stops the launch (an engaged bridge then holds, LINK_LOST). `g1_gscale` needs `/g1_arm_bridge/set_parameters` through zenoh, now on the allow-list: an authenticated laptop can change the bridge's runtime parameters (it accepts only `gravity_comp_scale`, `default_goal_tolerance`, `tracking_error_limit` within bounds, never during a trajectory).
+
 ## Operator sheet: move one arm's palm to a pose (real robot, path B)
 Prerequisite: the lab-day steps in HANDOFF.md up to and including the e-stop check. One person on the remote and the power switch, one typing. **Always look at the plan before executing.** Rehearsed in sim only.
 
 **Start**: Orin: `run_zenoh_orin.sh`, `run_bridge_lowcmd.sh live`. Laptop (`scripts/g1_shell.sh wifi`): `ros2 launch g1_moveit_config real.launch.py` (zenoh, heartbeat, RViz with `left_arm`, scaling 0.1), then `ros2 service call /g1_arm_bridge/engage std_srvs/srv/Trigger`. Engaging must not move the robot. Further commands below also run in a `g1_shell.sh wifi` shell.
 
-**1. Hands off the hips.** At rest the right thumb touches the hip (left: 0.5 cm clear), and MoveIt cannot plan from contact. Twice per arm (sim: about 7 cm clearance afterwards):
+**1. Shoulders out.** At the real resting pose the hands touch the hips, and the left shoulder yaw rests near -111 deg: turning it back needs much more room than just clearing the hip. From that pose (fake robot, 2026-12-11): **left +40 deg** (measured roll about 48 deg; at +30 deg `--ready` is still refused) and **right -20 deg** (about -27 deg):
 
-    python3 scripts/tools/g1_single_joint_move.py --joint left_shoulder_roll_joint --deg 10 --stay
-    python3 scripts/tools/g1_single_joint_move.py --joint right_shoulder_roll_joint --deg -10 --stay
+    g1_joint --joint left_shoulder_roll_joint --deg 10 --stay     # 4 times
+    g1_joint --joint right_shoulder_roll_joint --deg -10 --stay   # 2 times
 
-**2. Working posture.** From a hanging, straight arm a 5 cm palm move needs about 1 rad at the elbow. Repeat for each arm until it says "nothing to do" (sim: 4 steps):
+Each step starts from the **measured** angle, so with sag (gravity compensation off) it gains less than 10 deg: repeat until the printed measured angle is reached.
+
+**2. Working posture.** From a hanging, straight arm a 5 cm palm move needs about 1 rad at the elbow. Repeat for each arm until it says "nothing to do" (fake robot: 7 steps left, 5 right):
 
     python3 scripts/tools/g1_pose_goal.py --arm left --ready
 
@@ -285,7 +302,7 @@ It prints current and goal pose, the change of each joint, duration and clearanc
 
 The bridge always applies, whatever sends the goal: 0.5 rad/s cap, URDF joint limits, first point within 0.05 rad. At scaling 0.1 motions run at about 0.05 rad/s (5 cm takes 7-20 s).
 
-**Gravity compensation and accuracy.** The bridge starts with it OFF (`gravity_comp_scale` 0.0): the arm sags about 0.06 rad and again at the start of each motion (sim: 35-49 mm miss, "5 cm forward" went 2 cm back and 2.5 cm down). At scale 1.0, arms only, the miss was 1.0-4.5 mm and 0.4-1.1 deg in sim. It acts on the ARM joints only (the robot hangs by the torso, so the pelvis-fixed model is wrong for the waist). **Staged on the real robot; never run there yet.** Order: single-joint moves with it off; then, holding still, on the Orin:
+**Gravity compensation and accuracy.** The bridge starts with it OFF (`gravity_comp_scale` 0.0): the arm sags about 0.06 rad and again at the start of each motion (sim: 35-49 mm miss; in one "5 cm forward" test the palm moved +1.9 cm forward, +1.3 cm left and 3.5 cm DOWN, and an absolute goal asking about +2 cm in z ended at -1.2 cm). At scale 1.0, arms only, the miss was 1.0-4.5 mm and 0.4-1.1 deg in sim. It acts on the ARM joints only (the robot hangs by the torso, so the pelvis-fixed model is wrong for the waist). **Staged on the real robot; never run there yet.** Order: single-joint moves with it off; then, holding still, on the Orin:
 
     python3 /ws/scripts/tools/g1_gravity_check_real.py            # model tau_g vs measured tau_est per arm joint, at the current scale
     ros2 param set /g1_arm_bridge gravity_comp_scale 0.5          # ramped over 2 s; refused while a trajectory runs; write 1.0, not 1
@@ -293,9 +310,11 @@ The bridge always applies, whatever sends the goal: 0.5 rad/s cap, URDF joint li
 
 With 1.0 consistent, also tighten the success check: `ros2 param set /g1_arm_bridge default_goal_tolerance 0.05` (0.15 on the real profile because of sag with compensation off). Pose goals (steps 1-3) only after that.
 
+**WARNING: `release` after `--ready` hits the hips.** The return moves every joint toward the engage pose at the same speed, so shoulder roll arrives before shoulder yaw has turned back (modelled: hands 1.0 cm into the hip on the left, 0.3 cm on the right). `release`, one Ctrl-C, `g1_down.sh` on an engaged bridge, `release_bridge.sh`, and `engage` followed by `release` after LINK_LOST / TRACKING_ABORT all take this path. **End with L2+B** (damping, no driven motion), then `g1_down.sh`.
+
 **How to abort**
 - Stop this motion, keep holding: **Ctrl-C** in the `g1_pose_goal.py` terminal (tested), or RViz **Stop** (not tested).
-- Return to the engage pose, then damp: `ros2 service call /g1_arm_bridge/release std_srvs/srv/Trigger`, or on the Orin `/ws/docker/release_bridge.sh`. Note: the engage pose has the hands at the hips.
-- Damp at once: **Ctrl-C twice** in the bridge terminal on the Orin. Or the power switch. L2+B only if the e-stop check showed that it works.
+- Return to the engage pose, then damp (**read the warning above first**): `ros2 service call /g1_arm_bridge/release std_srvs/srv/Trigger`, or on the Orin `/ws/docker/release_bridge.sh`. Note: the engage pose has the hands at the hips.
+- Damp at once: **L2+B** on the remote (the bridge's own e-stop), **Ctrl-C twice** in the bridge terminal on the Orin, or the power switch.
 - Arm blocked or pushed: more than 0.25 rad from its command for 0.2 s, the bridge reports TRACKING_ABORT, aborts, holds the measured pose and rejects goals until `engage` or `release`.
 - Link or laptop lost: after 1 s the moving arm stops at its measured pose, the other keeps its command; both stay powered and stiff. Check the robot, then `engage` or `release`.

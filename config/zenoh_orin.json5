@@ -13,7 +13,7 @@
       allow: {
         publishers: ["/joint_states", "/g1_arm_bridge/diagnostics"],
         subscribers: ["/g1_arm_bridge/heartbeat"],
-        service_servers: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release"],
+        service_servers: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release", "/g1_arm_bridge/set_parameters"],
         service_clients: [],
         action_servers: [
           "/left_arm_controller/follow_joint_trajectory",

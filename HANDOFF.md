@@ -31,11 +31,11 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 - Local stop: `sudo ./docker/exec.sh /ws/docker/release_bridge.sh`. Returns to the engage pose, then damps (not instant). It needs a shell ON the Orin: if Wi-Fi is down, an SSH shell from the laptop is gone too.
 
 ### Open before any LIVE run (path B)
-1. **E-stop against our stream is unverified**: step 4 below, before any motion.
+1. **Checked on the real robot 2026-12-11: L2+B does NOT stop us** (debug mode, bridge ACTIVE: nothing happened). Ctrl-C once: ACTIVE -> RETURNING -> RAMP_OUT -> DAMPING -> IDLE, clean. Since then the bridge has its own L2+B e-stop (README "Remote e-stop"), tested with a fake robot and with a real L2+B press found in the 2026-12-07 recording (not yet live on the robot): verify the bits with `g1_remote_monitor.py`, then press it, before any commanded motion.
 2. **How to reach the Orin if Wi-Fi drops** (cable, second machine, keyboard)? Without it the only stops are the remote (unverified) and power.
 3. **Ask the lab how they return the robot to normal mode** (remote sequence or reboot): their code never calls SelectMode, so our `restore` (SelectMode "ai") has never been confirmed on this robot.
 4. ReleaseMode has no precondition in the SDK client or examples; follow the docs: suspended and damping / zero torque.
-5. **Gravity compensation (decided 2026-12-11: yes, staged).** Arm joints only (the robot hangs by the torso: the pelvis-fixed model is wrong for the waist, PD holds it), model = the Dex3 URDF. `run_bridge_lowcmd.sh` starts it at `gravity_comp_scale` 0.0 = off; change at runtime on the Orin (ramped 2 s, refused during a trajectory). Without it pose goals miss by 35-49 mm in sim; with it (arms only) 1.0-4.5 mm, 0.4-1.1 deg. Never run on the real robot.
+5. **Gravity compensation (decided 2026-12-11: yes, staged).** Arm joints only (the robot hangs by the torso: the pelvis-fixed model is wrong for the waist, PD holds it), model = the Dex3 URDF. `run_bridge_lowcmd.sh` starts it at `gravity_comp_scale` 0.0 = off; change at runtime on the Orin (ramped 2 s, refused during a trajectory). Without it pose goals miss by 35-49 mm in sim (correction: an earlier report said "5 cm forward went 2 cm back"; the forward move was +1.9 / +1.3 / -3.5 cm, forward but short and down); with it (arms only) 1.0-4.5 mm, 0.4-1.1 deg. Never run on the real robot.
 6. At the real resting pose (bag) the right thumb touches the hip: MoveIt rejects the start state until the shoulders are rolled out (README operator sheet, step 1).
 
 ### Tracking-error abort
@@ -43,35 +43,49 @@ Done and tested in sim / replay only: zenoh usrpwd auth (link not encrypted), pa
 - 0.25 because the modelled sag with compensation off reaches 0.22 rad with the arm outstretched (0.18 within `--ready` +-0.5). With gravity comp 1.0 consistent: `ros2 param set /g1_arm_bridge tracking_error_limit 0.15`.
 - Damping `kd` (decided 2026-12-11): arm joints 8.0, legs and waist 1.0, default of `run_bridge_lowcmd.sh` (dry and live; logged at startup). `unitree_rl_gym` damps with kp 0, kd 8. At kd 1 a raised arm (up to ~9 Nm at the shoulder) would drop fast.
 
-### Next lab day
-Roles: A holds the remote and the power switch, B types.
+### Next robot session (robot SUSPENDED, gravity comp OFF, hands disabled)
+Roles: A holds the remote and the power switch, B types. One command per step. Orin commands run in `~/erdem_g1_ws` on the Orin; two Orin terminals (bridge, spare) and two laptop windows (RViz, control shell).
+**Never run sim tests while the laptop launch / zenoh is connected to the Orin** (shared DDS domain 0 on loopback).
+**Never `release` / Ctrl-C once / `g1_down.sh` while engaged after `--ready`** (hands into the hips, README warning). End with L2+B.
 
-**Before going (laptop)**: `scripts/tools/g1_zenoh_dryrun_test.sh` must end ALL PASS. `git status` clean (`deploy_orin.sh` sends tracked files only).
+| # | Where | Command | Look for |
+|---|---|---|---|
+| 1 | robot | power on, hang on the gantry | boots, arms hang, feet clear |
+| 2 | laptop | `ping -c 3 192.168.1.164` | 3 replies |
+| 3 | laptop | `ssh -fNM -S ~/.ssh/g1-orin.sock unitree@192.168.1.164` | returns to the prompt |
+| 4 | laptop | `scripts/deploy_orin.sh` | list includes `docker/g1_up.sh`, no untracked warning |
+| 5 | laptop | `scripts/deploy_orin.sh --go` | ends without error |
+| 6 | Orin A | `sudo ./docker/run.sh` | `running: erdem_g1` |
+| 7 | Orin A | `sudo ./docker/exec.sh /ws/docker/build_ws.sh` | build summary, no failed package |
+| 8 | Orin A | `sudo ./docker/g1_tool.sh mode check` | `name='ai'` |
+| 9 | Orin A | `sudo ./docker/g1_tool.sh mode release --robot-supported` | `name=''`, `/lowcmd` 0 messages/s, LED solid yellow |
+| 10 | Orin A | `sudo ./docker/g1_tool.sh remote` (press L2+B, then Ctrl-C) | `pressed: L2 + B`, "would STOP" line. **ALL ZEROS or other buttons: stop here** |
+| 11 | Orin A | `sudo ./docker/g1_up.sh live` (type `live`) | "startup check passed", no TRACKING_ABORT |
+| 12 | Orin B | `sudo ./docker/g1_status.sh` | state IDLE, `remote_data: true`, 3 processes running; type `sudo ./docker/exec.sh /ws/docker/release_bridge.sh` without Enter (only usable before step 21) |
+| 13 | laptop | `scripts/g1_laptop_up.sh` | RViz opens, control shell prompt |
+| 14 | control | `g1_engage` | success; robot does not move |
+| 15 | remote | press L2+B | arms go limp (push a forearm), bridge logs REMOTE E-STOP, `g1_diag` STOPPED. **If it stays stiff: Ctrl-C twice in Orin A, stop the session** |
+| 16 | Orin A | `sudo ./docker/g1_down.sh` | bridge, recorder, zenoh stopped |
+| 17 | Orin A | `sudo ./docker/g1_up.sh live` | "startup check passed" |
+| 18 | control | `g1_engage` | success (wait ~6 s for the heartbeat if refused) |
+| 19 | control | `g1_joint --joint left_shoulder_roll_joint --deg 10 --stay` | arm moves outward only; repeat until measured >= 48 deg (4+ times) |
+| 20 | control | `g1_joint --joint right_shoulder_roll_joint --deg -10 --stay` | repeat until measured <= -27 deg (2+ times) |
+| 21 | control | `g1_pose --arm left --ready` | read plan, `y`; repeat until "from the working posture" with no "run again" (about 7). If REJECTED: stop, more shoulder roll |
+| 22 | control | `g1_pose --arm right --ready` | same (about 5) |
+| 23 | RViz | group `left_arm`, move marker a few cm, **Plan**, inspect, **Execute** (never Plan & Execute) | only the left arm, hand away from the body |
+| 24 | RViz | same for `right_arm` | same |
+| 25 | RViz | group `both_arms`, goal state `ready`, Plan, inspect, Execute | only if 21 and 22 both finished; hands stay in front, far from the body |
+| 26 | remote | press L2+B | arms sink slowly (damping), STOPPED. Instead of `release`, see the warning |
+| 27 | Orin A | `sudo ./docker/g1_down.sh` | all stopped, recorder summary |
+| 28 | laptop | `exit` in the control shell | "launch stopped" |
+| 29 | Orin A | decide: `sudo ./docker/g1_tool.sh mode restore` (never tested) or leave damped and power off | |
 
-**Deploy**: open the SSH master socket `~/.ssh/g1-orin.sock`; `scripts/deploy_orin.sh`, check the list, `--go`. Orin: `sudo ./docker/run.sh`, `sudo ./docker/exec.sh`, `/ws/docker/build_ws.sh`.
-
-**Part B, dry run (robot does not move)**: Orin shells: `run_zenoh_orin.sh`; `run_bridge_lowcmd.sh dry`; `g1_armsdk_record.py --topic /lowcmd_dryrun`. Laptop (`scripts/g1_shell.sh wifi`): `ros2 launch g1_moveit_config real.launch.py`, then `python3 scripts/tools/g1_dryrun_goals.py`. Log the model gravity torques at the resting pose: `python3 /ws/scripts/tools/g1_gravity_check_real.py --model-only | tee /ws/bags/tau_g_resting.txt`. Also close the launch once while engaged: the bridge must log LINK LOST. Review the recording; stop the dry bridge.
-
-**Live.** Robot suspended, damping (L2+B), area clear. Keep one Orin shell ready with `/ws/docker/release_bridge.sh` typed.
-1. Orin: `g1_motion_switcher.py check`, then `release --robot-supported`. LED / mode per docs; the tool shows /lowcmd 0 messages/s.
-2. `run_zenoh_orin.sh`; `run_bridge_lowcmd.sh live`: must log "startup check passed". Recorder: `g1_armsdk_record.py --topic /lowcmd --csv /ws/bags/estop.csv`. Another shell: `ros2 bag record -o /ws/bags/<date>_estop /lowstate /lowcmd /g1_arm_bridge/diagnostics`.
-3. Laptop: `real.launch.py`. Engage (gains ramp 3 s; robot must not move).
-4. **E-stop check, nothing commanded to move.** A gently deflects a forearm (a few cm: under 0.25 rad, or the bridge takes the pushed pose as its new target, TRACKING_ABORT) and lets go: it springs back (our hold). A presses L2+B. Note LED, whether arms / legs go soft, and push the forearm again:
-   - springs back = our /lowcmd is still obeyed: L2+B is NOT a stop. Do not move until the lab agrees on the stop method.
-   - viscous or limp = the remote overrides. Note whether it stays so while we keep publishing (wait 10 s).
-   End with **Ctrl-C twice** (damping at once). Do not use `release` here: it moves back to the engage pose. Write the result into this file; then restart from step 1.
-5. Link check, holding still: close `real.launch.py` while engaged: LINK LOST within ~1 s, arms stay. Start it again, engage.
-6. **First motions, gravity comp still OFF, single joints only:** `g1_single_joint_move.py --joint left_elbow_joint --deg 3`, then `--deg 5` on a joint of the other arm.
-7. **Gravity check, holding still** (Orin shell): `python3 /ws/scripts/tools/g1_gravity_check_real.py` at scale 0.0 (the motors supply gravity through PD; costs nothing). If CONSISTENT: `ros2 param set /g1_arm_bridge gravity_comp_scale 0.5`, wait 3 s, run it again. **Only if CONSISTENT** (no SIGN / MAG): `... gravity_comp_scale 1.0`, run it once more. Otherwise set 0.0 and stop here. **Goal tolerance** is 0.15 rad (for sag with comp off; it only judges success). With scale 1.0 CONSISTENT: `ros2 param set /g1_arm_bridge default_goal_tolerance 0.05` (refused during a trajectory); if goals then abort on tolerance, the real sag is larger than in sim: go back to 0.15. Hands near the hips add contact force and the hanging torques are small, so repeat the check after `--ready` (step 8).
-**Never run sim tests while the laptop launch / zenoh is connected to the Orin:** the `wifi` shell and the sim share DDS domain 0 on loopback, so test service calls would reach the real bridge.
-8. Per-arm pose goals, README "Operator sheet": shoulders out, `--ready`, gravity check again, then 5 cm goals with `g1_pose_goal.py`.
-9. `release` (returns, damps), Ctrl-C, `g1_motion_switcher.py restore` (robot -> zero torque). Hands later, separately.
+Rehearsed on the laptop with a fake robot that follows commands perfectly (no sag, no contact, no remote hardware): steps 14, 19-22, 25, 26; RViz clicking was not rehearsed. On the real robot the arms sag (about 0.1 rad expected with the shoulders out): tracking abort is 0.25 rad.
 
 ### Abort
-- Surprising motion: **Ctrl-C twice** in the bridge terminal (damping), or the power switch. L2+B only if step 4 showed it works.
-- Stop from another Orin shell: `/ws/docker/release_bridge.sh` (returns first, then damps).
-- Link lost (SSH / Wi-Fi / laptop): the bridge goes to LINK_LOST by itself and HOLDS; nothing more moves. It stays powered and stiff: end it with the local stop from a shell on the Orin, or the power switch. Do not close that terminal or kill -9: the motors keep the last command.
-- Heartbeat back: check the robot first, then `engage` to continue or `release` to end.
+- Any surprise: **L2+B** (once step 10 and 15 passed), else **Ctrl-C twice** in the bridge terminal, or the power switch.
+- Link lost: the bridge holds (LINK_LOST), powered and stiff: L2+B. Do not close its terminal or kill -9.
+- `/ws/docker/release_bridge.sh` returns to the engage pose first: only before `--ready`.
 
 ## Containers on the Orin
 Our old `erdem_g1` container was removed by our own `docker/stop.sh` (it did `docker rm`; since 5c it only stops, `--rm` removes). The user removed our failed build containers (keen_sammet, wonderful_allen). The three other old containers belong to others: never touch them.

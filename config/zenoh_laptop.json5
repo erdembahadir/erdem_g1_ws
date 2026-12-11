@@ -12,7 +12,7 @@
         publishers: ["/g1_arm_bridge/heartbeat"],
         subscribers: ["/joint_states", "/g1_arm_bridge/diagnostics"],
         service_servers: [],
-        service_clients: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release"],
+        service_clients: ["/g1_arm_bridge/engage", "/g1_arm_bridge/release", "/g1_arm_bridge/set_parameters"],
         action_servers: [],
         action_clients: [
           "/left_arm_controller/follow_joint_trajectory",

@@ -34,11 +34,12 @@ sdk2run() { "$WS/scripts/sdk2_run.sh" "\$@"; }   # run unitree_sdk2 C++ binaries
 ros2 daemon stop >/dev/null 2>&1 || true
 PS1="[g1-$MODE] \u@\h:\w\\\$ "
 echo "g1-shell: mode=$MODE RMW=\$RMW_IMPLEMENTATION domain=\$ROS_DOMAIN_ID iface=$IFACE venv=$([ "$PY" = 1 ] && echo yes || echo no)"
+[ -n "\$G1_RC" ] && source "\$G1_RC"   # extra definitions for this shell (g1_laptop_up.sh)
 [ -n "\$G1_CMD" ] && { eval "\$G1_CMD"; exit \$?; }   # non-interactive use: G1_CMD='...' g1_shell.sh sim
 RCEOF
 
 exec env -i HOME="$HOME" USER="${USER:-$(id -un)}" TERM="${TERM:-xterm}" LANG="${LANG:-C.UTF-8}" \
   ${DISPLAY:+DISPLAY="$DISPLAY"} ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"} \
   ${XAUTHORITY:+XAUTHORITY="$XAUTHORITY"} ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} \
-  ${G1_CMD:+G1_CMD="$G1_CMD"} \
+  ${G1_CMD:+G1_CMD="$G1_CMD"} ${G1_RC:+G1_RC="$G1_RC"} \
   PATH=/usr/local/bin:/usr/bin:/bin /bin/bash --noprofile --rcfile "$RC" -i
