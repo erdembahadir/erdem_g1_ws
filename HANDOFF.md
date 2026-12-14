@@ -13,7 +13,17 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 ## State left behind
 - Orin `~/erdem_g1_ws`: deployed from 52ebd55 (later commits are docs only, see `.deployed_commit`). Image `erdem_g1:jazzy` includes the zenoh bridge; workspace built. Build containers there cannot reach github.com:443, hence `docker/vendor/` (do not change the Orin's Docker networking).
 
-## In progress (checkpoint 2026-12-11, PC shut down mid-task)
+## In progress (WIP checkpoint 2026-12-14, NOT fully tested: do not deploy)
+The robot session of 2026-12-14 runs from a separate worktree at `2c7ec00`. Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
+
+Since `0f0e02c`:
+- Safe return now checks each arm's path for collisions before moving (`safe_return.hpp`): full return, else shoulder roll out only, else no powered motion; then kp ramps down. Loading the model adds ~1.2 s to bridge startup; the check takes median ~0.2 s, max ~5 s on the laptop (Orin: unknown).
+- Passed on this code: `g1_return_test.py`, params whitelist (213 checks), e-stop (extended), lowcmd, link, replay, gravity scale, zenoh dry run, tracking, armsdk, none mode, guard, MoveIt, bridge safety. (The return test ran before the last change, which only added rejection log lines.)
+- **Open:** `g1_return_geometry.py --poses 600`: 1 of 3601 chosen paths judged unsafe. The start pose has the left hand 4 cm inside the pelvis model (physically impossible); the path leaves it, dips again from -1.0 to -2.1 cm, and the bridge's coarser sampling (0.03 rad vs 0.02) steps over the first peak. Not fixed.
+- **Not run:** `g1_session_rehearsal.py` (new), so the session scripts with their stand-ins (`fake_orin/`, `fake_motion_switcher.py`) and `g1_group_goal.py` are untested.
+- README / HANDOFF instructions below are NOT updated for any of this.
+
+### Older notes (2026-12-11)
 **Do not deploy this commit to the Orin before the items below are done.** Last fully tested state: `2c7ec00` (all suites passed there; its `release` after `--ready` drives the hands into the hips).
 
 **1. Safe return** (`startReturn` / `nextReturnPhase` in `g1_arm_bridge`): implemented and **builds**; the bridge has **never been run** with it. Order: shoulder rolls out to 0.85 rad, elbows + wrists, shoulder yaw, shoulder pitch, roll in to 0.85; kp ramp now 3 s (was 1 s); rolls never brought back in under power. Same path for release, Ctrl-C once, release after LINK_LOST / TRACKING_ABORT; faults and L2+B do not move.

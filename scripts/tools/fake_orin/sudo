@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# TEST STAND-IN (g1_session_rehearsal.py): run the command as the current user.
+exec "$@"

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# TEST STAND-IN for docker on a development machine (g1_session_rehearsal.py): the "container" erdem_g1 is this machine, "exec" runs the command
+# here. Only the calls made by docker/{run,stop,g1_common}.sh. State: $G1_FAKE_DOCKER (a directory).
+S="${G1_FAKE_DOCKER:?G1_FAKE_DOCKER not set: this is a test stand-in, not docker}"
+case "$1" in
+  ps) case " $* " in
+        *" --filter "*) [ -f "$S/running" ] && echo "running: erdem_g1 (fake), status Up" ;;
+        *" -a "*) [ -f "$S/created" ] && echo erdem_g1 ;;
+        *) [ -f "$S/running" ] && echo erdem_g1 ;;
+      esac; exit 0 ;;
+  inspect) echo same-image ;;
+  start|run) touch "$S/created" "$S/running"; echo erdem_g1 ;;
+  stop) rm -f "$S/running"; echo erdem_g1 ;;
+  rm) rm -f "$S/created" "$S/running"; echo erdem_g1 ;;
+  exec)
+    shift; detach=0
+    while true; do case "$1" in -d) detach=1; shift ;; -i|-it) shift ;; *) break ;; esac; done
+    [ -f "$S/running" ] && [ "$1" = erdem_g1 ] || { echo "fake docker: container not running" >&2; exit 1; }
+    shift
+    if [ $detach = 1 ]; then setsid env --default-signal=INT,QUIT "$@" > /dev/null 2>&1 < /dev/null &
+    else exec "$@"; fi ;;
+  *) echo "fake docker: unsupported: $*" >&2; exit 1 ;;
+esac

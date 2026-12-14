@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Hand/wrist-to-body clearance along the bridge's RETURNING path, offline (no ROS nodes): random arm poses at least --start cm clear (what MoveIt
-can leave behind) back to the real resting engage pose, with and without gravity sag (quasi-static q = cmd - tau_g / kp). The path logic here must
-mirror startReturn() / nextReturnPhase() in g1_arm_bridge; g1_return_test.py checks the bridge itself. Also imported by that test."""
-import argparse, math, sys
+"""Sweep of the bridge's safe return, offline (no ROS nodes): random arm poses back to the real resting engage pose. The bridge's own path check
+(g1_return_check, same code as the node) picks a tier per arm; an independent implementation here (Python, pinocchio) then walks the chosen path,
+following the command and sagging (q = cmd - tau_g / kp), and counts paths that bring a hand closer to the body than min(2 cm, the best clearance
+reached so far). Also reports how often the FULL path without that check would have done so. Also imported by g1_return_test.py for the geometry.
+Inside a g1 sim shell:   python3 scripts/tools/g1_return_geometry.py [--poses 1000]"""
+import argparse, math, multiprocessing, os, subprocess, sys
 import coal  # noqa: F401
 import numpy as np
 import pinocchio as pin
@@ -39,9 +41,9 @@ class Model:
             self.pairs[side] = (gm, pin.GeometryData(gm))
         self.qi = {n: self.model.joints[self.model.getJointId(n)].idx_q for n in self.model.names[1:]}
 
-    def q(self, arms):
+    def q(self, arms, hands=None):
         q = pin.neutral(self.model)
-        for n, v in HANDS.items():
+        for n, v in (hands or HANDS).items():
             q[self.qi[n + "_joint"]] = v
         for n, v in zip(NAMES, arms):
             q[self.qi[n]] = v
@@ -57,10 +59,10 @@ class Model:
             q = cmd - self.gravity(q) / KP
         return q
 
-    def clearance(self, arms, side, stop_below=-1.0):
-        """closest hand/wrist-to-body distance [m]; bounding spheres skip pairs that cannot be the closest"""
+    def clearance(self, arms, side, cap=10.0, hands=None):
+        """closest hand/wrist-to-body distance [m], at most cap; bounding spheres skip pairs that cannot be the closest"""
         gm, gd = self.pairs[side]
-        pin.updateGeometryPlacements(self.model, self.data, gm, gd, self.q(arms))
+        pin.updateGeometryPlacements(self.model, self.data, gm, gd, self.q(arms, hands))
         bound = []
         for k, p in enumerate(gm.collisionPairs):
             c, r = [], []
@@ -69,34 +71,39 @@ class Model:
                 c.append(gd.oMg[i].act(g.aabb_center))
                 r.append(g.aabb_radius)
             bound.append((np.linalg.norm(c[0] - c[1]) - r[0] - r[1], k))
-        best, who = 10.0, None
+        best, who = cap, None
         for lb, k in sorted(bound):
             if lb >= best:
                 break
             d = pin.computeDistance(gm, gd, k).min_distance
             if d < best:
                 best, who = d, (gm.geometryObjects[gm.collisionPairs[k].first].name, gm.geometryObjects[gm.collisionPairs[k].second].name)
-            if best < stop_below:
-                break
         return best, who
 
 
-def return_path(start, engage, n=12):
-    """commanded arm poses along RETURNING (same phases as the bridge; every joint at the same speed)"""
-    cmd, out = np.array(start, float), []
-    park = [max(RETURN_ROLL, (1 if s == 0 else -1) * engage[7 * s + 1]) for s in (0, 1)]
-    sign, need = (1, -1), []
+FULL, SHOULDER, NONE = 2, 1, 0
+MARGIN, TOL = 0.02, 0.006   # the bridge allows 3 mm below; 3 mm more for the different sampling of this check
+
+
+def return_path(start, engage, tiers=(FULL, FULL), step=0.02):
+    """commanded arm poses along RETURNING (mirror of returnPhaseTarget in safe_return.hpp; every joint at the same speed)"""
+    cmd, out, sign = np.array(start, float), [], (1, -1)
+    park = [max(RETURN_ROLL, sign[s] * engage[7 * s + 1]) for s in (0, 1)]
+    tiers = list(tiers)
     for s in (0, 1):
         roll = 7 * s + 1
-        need.append(sign[s] * cmd[roll] > park[s] + 0.1 or any(abs(cmd[i] - engage[i]) > 0.1 for i in range(7 * s, 7 * s + 7) if i != roll))
+        if not (sign[s] * cmd[roll] > park[s] + 0.1 or any(abs(cmd[i] - engage[i]) > 0.1 for i in range(7 * s, 7 * s + 7) if i != roll)):
+            tiers[s] = NONE
     for phase in range(5):   # roll out | elbow, wrists | yaw | pitch | roll in to the park angle
         target = cmd.copy()
         for s in (0, 1):
             roll = 7 * s + 1
-            if not need[s]:
+            if tiers[s] == NONE:
                 continue
             if phase == 0:
                 target[roll] = sign[s] * max(sign[s] * cmd[roll], park[s])
+            elif tiers[s] != FULL:
+                continue
             elif phase == 4:
                 target[roll] = sign[s] * park[s]
             else:
@@ -104,49 +111,99 @@ def return_path(start, engage, n=12):
                     target[7 * s + j] = engage[7 * s + j]
         far = np.max(np.abs(target - cmd))
         if far > 1e-6:
-            for d in np.linspace(0, far, max(2, int(n * far) + 2))[1:]:
+            for d in np.linspace(0, far, int(far / step) + 2)[1:]:
                 out.append(cmd + np.clip(target - cmd, -d, d))
             cmd = target
     return out
 
 
+def walk(m, start, engage, side, tiers):
+    """(passes, worst clearance) of one arm along the path, following and sagging"""
+    ok, worst = True, MARGIN
+    path = [np.array(start, float)] + return_path(start, engage, tiers)
+    for sag in (False, True):
+        reached = -1e9
+        for c in path:
+            d = m.clearance(m.sag(c) if sag else c, ("left", "right")[side], MARGIN)[0]
+            if reached > -1e8 and d < min(MARGIN, reached) - TOL:
+                ok = False
+            reached, worst = max(reached, d), min(worst, d)
+    return ok, worst
+
+
+_M = None
+
+
+def _verify(case):
+    global _M
+    _M = _M or Model()
+    pose, engage, side, tier = case
+    tiers = [NONE, NONE]
+    tiers[side] = tier
+    ok, worst = walk(_M, pose, engage, side, tiers)
+    full_ok = ok if tier == FULL else walk(_M, pose, engage, side, [FULL if i == side else NONE for i in (0, 1)])[0]
+    s = ("left", "right")[side]
+    start = min(_M.clearance(_M.sag(pose) if sag else pose, s, 0.05)[0] for sag in (False, True))   # following and sagging
+    return ok, worst, full_ok, start
+
+
+def cpp_check(cases):
+    """cases: (commanded arms, engage arms) -> per case [tier left, tier right, start left, start right, ms] from the bridge's own code"""
+    from ament_index_python.packages import get_package_prefix
+    share = get_package_share_directory("g1_description")
+    exe = get_package_prefix("g1_arm_bridge") + "/lib/g1_arm_bridge/g1_return_check"
+    order = [f"{s}_hand_{f}" for s, fs in (("left", ("thumb_0", "thumb_1", "thumb_2", "middle_0", "middle_1", "index_0", "index_1")),
+                                             ("right", ("thumb_0", "thumb_1", "thumb_2", "index_0", "index_1", "middle_0", "middle_1"))) for f in fs]
+    text = "".join(" ".join(f"{v:.9f}" for v in (*p, *e, *(HANDS[n] for n in order))) + "\n" for p, e in cases)
+    r = subprocess.run([exe, share + "/urdf/g1_29dof_with_hand.urdf", share.rsplit("/", 1)[0]], input=text, capture_output=True, text=True, check=True, timeout=1200)
+    return [[float(v) for v in line.split()] for line in r.stdout.splitlines()]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--poses", type=int, default=150, help="poses per set")
-    ap.add_argument("--start", type=float, default=5.0, help="cm of clearance the start pose must have")
+    ap.add_argument("--poses", type=int, default=1000, help="poses per set")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     m = Model()
-    rng = np.random.default_rng(a.seed)
-    lim = [(m.model.lowerPositionLimit[m.qi[n]], m.model.upperPositionLimit[m.qi[n]]) for n in NAMES[:7]]
+    lim = [(m.model.lowerPositionLimit[m.qi[n]], m.model.upperPositionLimit[m.qi[n]]) for n in NAMES]
     work = [(-1.5, 0.5), (0.0, 1.4), (-1.2, 1.2), (-0.3, 1.8), (-1.2, 1.2), (-0.8, 0.8), (-0.8, 0.8)]   # where an operator would put the arm
+    mirror = np.array([1, -1, -1, 1, -1, 1, -1])
+    rest = np.array(REST_ARMS)
+    known = rest.copy()
+    known[:7] = [-2.86, -1.08, 1.6, 0.86, -1.12, 0.63, -1.19]   # arm overhead behind the back: the full path takes the left wrist to the head
     failed = False
-    for label, ranges in (("front workspace", work), ("whole joint range", lim)):
-        for sag in (False, True):
-            for side, s in (("left", 0), ("right", 1)):
-                done, worst, bad = 0, (10.0, None, None), 0
-                rng = np.random.default_rng(a.seed + s)
-                while done < a.poses:
-                    pose = np.array(REST_ARMS)
-                    v = np.array([rng.uniform(*r) for r in ranges])
-                    if side == "right":
-                        v *= np.array([1, -1, -1, 1, -1, 1, -1])
-                        if ranges is lim:
-                            v = np.array([rng.uniform(m.model.lowerPositionLimit[m.qi[n]], m.model.upperPositionLimit[m.qi[n]]) for n in NAMES[7:]])
-                    pose[7 * s:7 * s + 7] = v
-                    if m.clearance(m.sag(pose) if sag else pose, side, a.start / 100)[0] < a.start / 100:
-                        continue
-                    done += 1
-                    low = (10.0, None)
-                    for c in return_path(pose, REST_ARMS):
-                        d = m.clearance(m.sag(c) if sag else c, side)
-                        if d[0] < low[0]:
-                            low = d
-                    bad += low[0] < 0.02
-                    if low[0] < worst[0]:
-                        worst = (low[0], low[1], np.round(pose[7 * s:7 * s + 7], 2).tolist())
+    with multiprocessing.Pool(min(20, os.cpu_count())) as pool:
+        for label, front in (("front workspace", True), ("whole joint range", False), ("whole range, other engage poses", False), ("known bad pose", False)):
+            for side, sn in ((0, "left"), (1, "right")):
+                if label == "known bad pose" and side == 1:
+                    continue
+                rng = np.random.default_rng(a.seed + side)
+                cases = []
+                for _ in range(1 if label == "known bad pose" else a.poses):
+                    pose, engage = rest.copy(), rest.copy()
+                    if label == "known bad pose":
+                        pose = known
+                    elif front:
+                        pose[7 * side:7 * side + 7] = [rng.uniform(*r) for r in work] * (mirror if side else 1)
+                    else:
+                        pose[7 * side:7 * side + 7] = [rng.uniform(*r) for r in lim[7 * side:7 * side + 7]]
+                    if label.endswith("engage poses"):   # engaged somewhere else than the resting pose (e.g. after a restart)
+                        engage[7 * side:7 * side + 7] = np.clip(rest[7 * side:7 * side + 7] + rng.uniform(-0.6, 0.6, 7), *zip(*lim[7 * side:7 * side + 7]))
+                    cases.append((pose, engage))
+                plans = cpp_check(cases)
+                res = pool.map(_verify, [(p, e, side, int(r[side])) for (p, e), r in zip(cases, plans)], chunksize=4)
+                tiers = [int(r[side]) for r in plans]
+                bad = sum(not c[0] for c in res)
+                clear = [c for c in res if c[3] >= MARGIN]   # clear of the body both following and sagging
+                worst_clear = min((c[1] for c in clear), default=None)
+                good = [t for c, t in zip(res, tiers) if c[3] >= 0.05]   # as MoveIt / g1_pose would leave an arm
+                times = sorted(r[4] for r in plans)
                 failed |= bad > 0
-                print(f"{label}, {'sag' if sag else 'no sag'}, {side}: {a.poses} poses, {bad} come under 2 cm; worst {worst[0] * 100:.1f} cm {worst[1]} from {worst[2]}", flush=True)
+                print(f"{label}, {sn}: {len(cases)} poses | full {tiers.count(2)}, shoulder only {tiers.count(1)}, no motion {tiers.count(0)} | "
+                      f"of {len(good)} starting >= 5 cm clear: full {good.count(2)}, shoulder {good.count(1)}, none {good.count(0)} | UNSAFE chosen paths {bad} | "
+                      f"worst clearance from a >= 2 cm start {'-' if worst_clear is None else f'{worst_clear * 100:.1f} cm'} | "
+                      f"full path unchecked would be unsafe in {sum(not c[2] for c in res)} | check time median {times[len(times) // 2]:.0f}, max {times[-1]:.0f} ms", flush=True)
+    print("RESULT:", "FAILED" if failed else "ALL PASS")
     sys.exit(1 if failed else 0)
 
 

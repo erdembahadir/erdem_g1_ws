@@ -16,5 +16,7 @@
   <depend>unitree_hg</depend>
   <depend>urdf</depend>
   <depend>pinocchio</depend>
+  <depend>ament_index_cpp</depend>
+  <exec_depend>g1_description</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

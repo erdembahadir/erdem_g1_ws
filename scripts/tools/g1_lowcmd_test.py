@@ -43,7 +43,17 @@ def stop(p, sig=signal.SIGINT, wait=20):
 
 
 def bridge(log, mode="live"):
+    diag.clear()   # a previous bridge's last IDLE must not count
     return start(["bash", f"{WS}/docker/run_bridge_lowcmd.sh", mode, *HAND], log, stdin="live\n")
+
+
+def logged(log, text, timeout=20):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if text in open(f"{OUT}/{log}").read():
+            return True
+        spin(0.1)
+    return False
 
 
 def check(name, ok, detail=""):
@@ -152,8 +162,8 @@ try:
     check("live: refuses to start on foreign messages", wait_exit(x, 10) == 2, f"(exit {x.poll()})")
     d = bridge("lc_dry.log", "dry")
     check("dry: starts anyway (IDLE)", wait_state("IDLE"))
-    spin(1.5)
-    check("dry: logs that live mode would refuse", "LIVE mode WOULD REFUSE" in open(f"{OUT}/lc_dry.log").read())
+    check("dry: logs that live mode would refuse", logged("lc_dry.log", "LIVE mode WOULD REFUSE"))
+    spin(0.5)
     check("dry: engage works", call(engage_c).success and wait_state("ACTIVE", 8))
     send(LJ, [(0.0, [js[j] for j in LJ]), (2.0, [js[j] + (0.2 if j == "left_elbow_joint" else 0) for j in LJ])])
     spin(0.5)
@@ -165,8 +175,7 @@ try:
     cmds.clear()
     x = bridge("lc_idle_endpoint.log")
     t0 = time.time()
-    check("live: starts when /lowcmd is silent although an endpoint exists", wait_state("IDLE") and (spin(3.5) or True) and x.poll() is None
-          and "startup check passed" in open(f"{OUT}/lc_idle_endpoint.log").read())
+    check("live: starts when /lowcmd is silent although an endpoint exists", logged("lc_idle_endpoint.log", "startup check passed") and x.poll() is None)
     check("still publishes nothing without engage", len(cmds) == 0)
     stop(x); n.destroy_publisher(fp); spin(1.5)
 

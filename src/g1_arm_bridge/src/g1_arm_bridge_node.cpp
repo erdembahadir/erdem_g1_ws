@@ -32,17 +32,20 @@
 #include <cmath>
 #include <csignal>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "ament_index_cpp/get_package_share_directory.hpp"
 #include "control_msgs/action/follow_joint_trajectory.hpp"
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "g1_arm_bridge/gravity_comp.hpp"
 #include "g1_arm_bridge/joint_map.hpp"
 #include "g1_arm_bridge/output.hpp"
+#include "g1_arm_bridge/safe_return.hpp"
 #include "g1_arm_bridge/trajectory.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -172,6 +175,10 @@ class G1ArmBridge : public rclcpp::Node {
 
     for (int i = 0; i < kNumJoints; ++i) name_to_idx_[jointName(i)] = i;
     for (int i = 0; i < kNumJoints; ++i) target_[i] = 0.0;
+    if (managed_) {   // the return's collision check needs the meshes: fail at startup, not at release
+      const std::string share = ament_index_cpp::get_package_share_directory("g1_description");
+      return_checker_ = std::make_unique<ReturnChecker>(urdf_xml, std::vector<std::string>{share.substr(0, share.find_last_of('/'))});
+    }
 
     lowstate_sub_ = create_subscription<unitree_hg::msg::LowState>(
         "/lowstate", 10, [this](unitree_hg::msg::LowState::SharedPtr m) { onLowState(*m); });
@@ -216,8 +223,16 @@ class G1ArmBridge : public rclcpp::Node {
 
     // runtime parameter whitelist (every mode, also through zenoh set_parameters): everything else is rejected and logged. Registered after all declarations.
     pre_param_cb_ = add_pre_set_parameters_callback([this](std::vector<rclcpp::Parameter> &ps) {
-      for (const auto &p : ps)
-        if (!has_parameter(p.get_name())) RCLCPP_WARN(get_logger(), "parameter change REJECTED: '%s' is not a parameter of this node", p.get_name().c_str());
+      // rclcpp refuses these itself, before onSetParameters: log them here
+      for (const auto &p : ps) {
+        const std::string &name = p.get_name();
+        const char *why = nullptr;
+        if (!has_parameter(name)) why = "not a parameter of this node";
+        else if (describe_parameter(name).read_only) why = "read-only";
+        else if (p.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) why = "parameters cannot be deleted";
+        else if (p.get_type() != get_parameter(name).get_type()) why = "wrong type (a double is written 1.0, not 1)";
+        if (why) RCLCPP_WARN(get_logger(), "parameter change REJECTED: %s: %s", name.c_str(), why);
+      }
     });
     param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) { return onSetParameters(ps); });
 
@@ -761,37 +776,39 @@ class G1ArmBridge : public rclcpp::Node {
     abortGoals("release");
     startReturn();
   }
-  // Return in phases (see the header comment): the arms never move toward the body with their shoulders in.
-  static int rollJoint(int side) { return kFirstArmMotor + 7 * side + 1; }
-  static double outward(int side) { return side == 0 ? 1.0 : -1.0; }   // sign of shoulder roll away from the body
-  double returnRoll(int side) const { return std::max(return_roll_, outward(side) * engage_q_[rollJoint(side)]); }
+  // Return in phases (safe_return.hpp): each arm's path is collision-checked first (in a worker thread, so the command stream keeps running;
+  // the current command is held meanwhile), and an arm whose path does not pass only rolls its shoulder out, or does not move at all.
   void startReturn() {
     for (int i = firstManaged(); i < kNumBody; ++i) target_[i] = cmd_[i];
-    for (int side = 0; side < 2; ++side) {
-      const int roll = rollJoint(side), first = roll - 1;
-      return_arm_[side] = outward(side) * cmd_[roll] > returnRoll(side) + 0.1;
-      for (int i = first; i < first + 7; ++i)
-        if (i != roll && std::fabs(cmd_[i] - engage_q_[i]) > 0.1) return_arm_[side] = true;
-      if (return_arm_[side]) target_[roll] = outward(side) * std::max(outward(side) * cmd_[roll], returnRoll(side));
-    }
-    return_phase_ = 1;
-    RCLCPP_WARN(get_logger(), "return: left arm %s, right arm %s; then kp ramps down over %.0f s and the arms sink on the damping kd",
-                return_arm_[0] ? "shoulder out, then joints back" : "stays", return_arm_[1] ? "shoulder out, then joints back" : "stays", kReleaseRampSeconds);
+    ReturnChecker::Input in;
+    in.cmd = cmd_; in.engage = engage_q_; in.kp = kp_; in.q = q_; in.quat = quat_; in.return_roll = return_roll_;
+    return_phase_ = 0;
+    return_plan_ = std::async(std::launch::async, [this, in] { return return_checker_->plan(in); });
+    RCLCPP_WARN(get_logger(), "return: checking the path of both arms");
     setState(ArmState::RETURNING);
   }
+  // false while the check runs (and on the tick that sets the first phase's targets)
+  bool returnPlanned() {
+    if (!return_plan_.valid()) return true;
+    if (return_plan_.wait_for(0s) != std::future_status::ready) return false;
+    const auto r = return_plan_.get();
+    for (int side = 0; side < 2; ++side) {
+      const auto &a = r.arm[side];
+      return_tier_[side] = a.tier;
+      const char *arm = side == 0 ? "left" : "right";
+      if (!a.needed) RCLCPP_WARN(get_logger(), "return: %s arm stays (already at the engage pose)", arm);
+      else if (a.tier == ReturnTier::FULL) RCLCPP_WARN(get_logger(), "return: %s arm %s (path clearance >= %.1f cm)", arm, tierName(a.tier), a.worst * 100);
+      else RCLCPP_ERROR(get_logger(), "return: %s arm %s: %s", arm, tierName(a.tier), a.blocked_by.c_str());
+    }
+    RCLCPP_WARN(get_logger(), "return: then kp ramps down over %.0f s and the arms sink on the damping kd", kReleaseRampSeconds);
+    nextReturnPhase();
+    return false;   // this tick's remaining distance was computed before the first phase had its targets
+  }
   bool nextReturnPhase() {   // true: another phase was started
-    // joint within the arm: 0 shoulder pitch, 1 roll, 2 yaw, 3 elbow, 4-6 wrist. Order found with scripts/tools/g1_return_geometry.py: elbow and
-    // wrists BEFORE shoulder yaw, yaw before pitch (other orders sweep the hand into the hip from some poses).
-    static constexpr unsigned kPhaseJoints[3] = {0b1111000, 0b0000100, 0b0000001};
-    if (return_phase_ <= 3) {
-      for (int i = firstManaged(); i < kNumBody; ++i) {
-        if (i < kFirstArmMotor) { if (return_phase_ == 1) target_[i] = engage_q_[i]; continue; }   // arm_sdk: waist with the first group
-        if (return_arm_[(i - kFirstArmMotor) / 7] && (kPhaseJoints[return_phase_ - 1] >> ((i - kFirstArmMotor) % 7) & 1)) target_[i] = engage_q_[i];
-      }
-    } else if (return_phase_ == 4) {
-      for (int side = 0; side < 2; ++side)
-        if (return_arm_[side]) target_[rollJoint(side)] = outward(side) * returnRoll(side);
-    } else return false;
+    if (return_phase_ >= kReturnPhases) return false;
+    for (int side = 0; side < 2; ++side) returnPhaseTarget(return_phase_, side, return_tier_[side], engage_q_, return_roll_, target_);
+    if (return_phase_ == 1)   // arm_sdk: waist with the second group
+      for (int i = firstManaged(); i < kFirstArmMotor; ++i) target_[i] = engage_q_[i];
     ++return_phase_;
     return true;
   }
@@ -842,7 +859,7 @@ class G1ArmBridge : public rclcpp::Node {
       max_cmd_step_ = std::max(max_cmd_step_, std::fabs(d));
       remaining = std::max(remaining, std::fabs(goal - cmd_[i]));
     }
-    if (state_ == ArmState::RETURNING && remaining < 1e-4 && !nextReturnPhase()) {
+    if (state_ == ArmState::RETURNING && returnPlanned() && remaining < 1e-4 && !nextReturnPhase()) {
       if (real_lowcmd_) { ramp_rate_ = std::max(weight_, 1e-3) / kReleaseRampSeconds; setState(ArmState::RAMP_OUT); }   // planned release only; faults damp at once
       else startRampOut(2.0);
     }
@@ -1097,7 +1114,9 @@ class G1ArmBridge : public rclcpp::Node {
   std::array<double, kNumBody> over_{};
   double return_roll_{0.85};
   int return_phase_{0};
-  bool return_arm_[2]{false, false};
+  ReturnTier return_tier_[2]{ReturnTier::NONE, ReturnTier::NONE};
+  std::unique_ptr<ReturnChecker> return_checker_;
+  std::future<ReturnChecker::Result> return_plan_;   // declared after the checker: destroyed (and joined) first
   rclcpp::node_interfaces::PreSetParametersCallbackHandle::SharedPtr pre_param_cb_;
   bool stopped_{false}, stop_publishes_{false}, remote_seen_{false};
   int estop_samples_{0};

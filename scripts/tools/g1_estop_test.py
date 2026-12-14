@@ -48,7 +48,7 @@ def check(name, ok, detail=""):
 
 q = [0.0] * 29
 q[18] = q[25] = 0.5
-remote = {"held": [], "queue": []}    # held: keys in every sample; queue: keys per single sample
+remote = {"held": [], "queue": [], "gap_until": 0.0}    # held: keys in every sample; queue: keys per single sample; gap: no /lowstate at all
 cmds = []
 rclpy.init()
 robot = rclpy.create_node("g1_fake_robot")
@@ -58,6 +58,8 @@ hp = [robot.create_publisher(HandState, f"/lf/dex3/{s}/state", 10) for s in ("le
 
 
 def tick():
+    if time.time() < remote["gap_until"]:
+        return
     s = LowState(); s.mode_machine = 5; s.imu_state.quaternion = [1.0, 0.0, 0.0, 0.0]
     for i in range(29):
         s.motor_state[i].q = float(q[i])
@@ -167,18 +169,23 @@ def press(label):
 
 
 try:
-    start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat.log")
+    heart = start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat.log")
     print("== live, real profile")
     b = bridge("live", "live.log")
     check("engage", call("engage").success and wait(lambda: diag.get("state") == "ACTIVE", 8))
     for name, held in (("L2 alone", [L2]), ("B alone", [B]), ("all other buttons", [(2, 0xDF), (3, 0xFD)])):
         remote["held"] = held; spin(0.5)
         check(f"{name}: no stop", diag["state"] == "ACTIVE")
-    remote["held"] = []
+    remote["held"] = []; spin(2.0)
+    check("all-zero remote data: no stop, reported as not seen", diag["state"] == "ACTIVE" and diag.get("remote_data") == "false")
     remote["queue"] = [[L2, B]]; spin(0.5)
     check("L2+B on ONE sample: no stop", diag["state"] == "ACTIVE")
     remote["queue"] = [[L2, B], [], [L2, B], []]; spin(0.5)
     check("two single samples, not consecutive: no stop", diag["state"] == "ACTIVE")
+    remote["queue"] = [[L2, B]]; spin(0.3)
+    remote["gap_until"] = time.time() + 0.3; remote["queue"] = [[L2, B]]; spin(1.0)
+    check("one sample, stale gap, one sample: no L2+B stop (the gap itself faults to damping)", diag["state"] != "STOPPED", f"({diag['state']})")
+    check("engage again after the gap", wait(lambda: diag.get("state") == "IDLE", 5) and call("engage").success and wait(lambda: diag.get("state") == "ACTIVE", 8))
     h = goal(0.8, 3.0); spin(0.8)
     r = h.get_result_async()
     mark = press("mid-motion")
@@ -204,6 +211,29 @@ try:
     check("STOPPED from IDLE", wait(lambda: diag.get("state") == "STOPPED", 3))
     stopped_checks(mark, "/lowcmd")
     stop(b)
+
+    print("== live, during the safe return")
+    b = bridge("live", "returning.log")
+    check("engage", call("engage").success and wait(lambda: diag.get("state") == "ACTIVE", 8))
+    h = goal(-0.8, 3.0); rclpy.spin_until_future_complete(n, h.get_result_async(), timeout_sec=15)
+    call("release")
+    check("RETURNING", wait(lambda: diag.get("state") == "RETURNING", 3))
+    spin(0.3)
+    mark = press("returning")
+    check("STOPPED during the return", wait(lambda: diag.get("state") == "STOPPED", 3))
+    stopped_checks(mark, "/lowcmd")
+    stop(b)
+
+    print("== live, link lost")
+    b = bridge("live", "linklost.log")
+    check("engage", call("engage").success and wait(lambda: diag.get("state") == "ACTIVE", 8))
+    stop(heart)
+    check("LINK_LOST", wait(lambda: diag.get("state") == "LINK_LOST", 5))
+    mark = press("link lost")
+    check("STOPPED from LINK_LOST", wait(lambda: diag.get("state") == "STOPPED", 3))
+    stopped_checks(mark, "/lowcmd")
+    stop(b)
+    heart = start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat2.log"); spin(2.0)
 
     print("== dry run")
     b = bridge("dry", "dry.log")

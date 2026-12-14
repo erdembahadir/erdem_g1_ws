@@ -54,6 +54,7 @@ q[15:] = G.REST_ARMS
 gains = {"kp": np.zeros(29), "kd": np.zeros(29), "tau": np.zeros(29), "cmd": q.copy(), "live": False}
 sag = {"on": True}
 hist = []       # (time, state, measured arms, commanded arms, kp of left elbow)
+cmds = []       # every LowCmd received: (time, kp of left elbow, commanded arms)
 diag = {}
 rclpy.init()
 robot = rclpy.create_node("g1_fake_robot")
@@ -93,6 +94,7 @@ def on_cmd(m):
         c = m.motor_cmd[i]
         gains["kp"][i], gains["kd"][i], gains["tau"][i], gains["cmd"][i] = c.kp, c.kd, c.tau, c.q
     gains["live"] = True
+    cmds.append((time.time(), float(gains["kp"][18]), gains["cmd"][15:].copy()))
 
 
 robot.create_subscription(LowCmd, "/lowcmd", on_cmd, 100)
@@ -163,6 +165,10 @@ RVIZ = np.array([-0.8, 0.5, 0.0, 0.3, 0, 0, 0, -0.6, -0.6, 0.3, 0.6, 0, 0, 0])
 SRDF = np.array([-0.3, 0.15, 0, 0, 0, 0, 0, -0.3, -0.15, 0, 0, 0, 0, 0])
 HARD = np.array([-0.62, 1.04, -1.8, 0.16, -1.89, -1.35, -0.92, -0.8, -0.5, 0.58, -0.25, -0.42, 0.11, -0.54])   # worst pose of the offline sweep
 FRONT = np.array([0.08, 0.7, -0.66, -0.1, 0.98, 0.41, -0.52, -0.8, -0.5, 0.3, 0.6, 0, 0, 0])   # a pose where the joint order matters
+# poses whose full path the bridge must refuse (from the offline sweep): left arm overhead behind the back (the full path takes the wrist to the
+# head), and a right arm whose joints cannot come back without the hand reaching the body. Neither may get any powered motion.
+BEHIND = OUT_POSE.copy(); BEHIND[:7] = [-2.86, -1.08, 1.6, 0.86, -1.12, 0.63, -1.19]
+TUCKED = OUT_POSE.copy(); TUCKED[1] = 0.84; TUCKED[7:] = [0.18, -1.1, 0.83, -0.1, 1.15, 0.32, 0.25]
 heart = None
 segments = []   # (label, history of the return)
 
@@ -173,6 +179,8 @@ def bridge(log):
     gains["live"] = False; q[15:] = REST; diag.clear()
     b = start(["bash", f"{WS}/docker/run_bridge_lowcmd.sh", "live"], log, stdin="live\n")
     check("bridge up", wait(lambda: "created" in open(b.log).read() and "heartbeat_age_s" in diag, 30))
+    global current
+    current = b
     return b
 
 
@@ -184,26 +192,35 @@ def engage(path):
     check("engaged and posed", ok and diag.get("state") == "ACTIVE", f"({diag.get('state')}, worst sag {np.max(np.abs(gains['cmd'][15:] - q[15:])):.3f} rad)")
 
 
-def returned(label, trigger, moves=True):
-    hist.clear()
+def returned(label, trigger, moves=True, bridge_exits=None):
+    """judged on the commands the fake robot received and the bridge log, not on diagnostics (they stop when the bridge exits)"""
+    hist.clear(); cmds.clear()
+    log0 = len(open(current.log).read())
     t0 = time.time()
     trigger()
-    ok = wait(lambda: diag.get("state") == "IDLE", 40)
+    text = lambda: open(current.log).read()[log0:]
+    ok = wait(lambda: "-> IDLE" in text() and (bridge_exits is None or bridge_exits.poll() is not None), 40)
+    took = time.time() - t0
     spin(0.3)
     seg = list(hist)
+    got = list(cmds)
     spin(3.0)   # sinking on the damping kd after the bridge went quiet
-    seg_states = [h[1] for h in seg]
-    check(f"{label}: reaches IDLE without TRACKING_ABORT", ok and "TRACKING_ABORT" not in seg_states, f"({time.time() - t0 - 3.3:.1f} s)")
+    check(f"{label}: reaches IDLE without TRACKING_ABORT", ok and "TRACKING_ABORT" not in text(), f"({took:.1f} s)")
+    ramp = [c for c in got if 0.05 < c[1] < 39.9]   # kp between full and off
+    moved = max((float(np.max(np.abs(c[2] - got[0][2]))) for c in got if c[1] >= 39.9), default=0.0)   # command change at full gain
+    frozen = max((float(np.max(np.abs(c[2] - ramp[0][2]))) for c in ramp), default=9.0)
+    check(f"{label}: kp ramps out over ~3 s with the command frozen", bool(ramp) and 2.6 <= ramp[-1][0] - ramp[0][0] <= 3.4 and frozen < 0.01,
+          f"({ramp[-1][0] - ramp[0][0] if ramp else 0:.1f} s, command change during the ramp {frozen:.4f} rad)")
     ret = [h for h in seg if h[1] == "RETURNING"]
-    ramp = [h for h in seg if h[1] == "RAMP_OUT"]
-    check(f"{label}: kp ramps out over ~3 s with the command frozen", bool(ramp) and 2.6 <= ramp[-1][0] - ramp[0][0] <= 3.4 and np.max(np.abs(ramp[-1][3] - ramp[1][3])) < 0.01,
-          f"({ramp[-1][0] - ramp[0][0] if ramp else 0:.1f} s)")
     if moves:
         err = max(float(np.max(np.abs(h[3] - h[2]))) for h in ret)
-        print(f"      largest |command - measured| during the return: {err:.3f} rad")
+        print(f"      largest |command - measured| during the return: {err:.3f} rad, command moved {moved:.2f} rad")
     else:
-        check(f"{label}: no return motion", not ret or np.max(np.abs(ret[-1][3] - ret[0][3])) < 0.01)
-    segments.append((label, ret, ramp, hist[-1][2].copy(), moves))
+        check(f"{label}: no return motion", moved < 0.01, f"({moved:.4f} rad)")
+    for line in text().splitlines():
+        if "return: " in line and "arm" in line:
+            print("      " + line.split("]: ", 1)[-1][:200])
+    segments.append((label, ret, [h for h in seg if h[1] == "RAMP_OUT"], hist[-1][2].copy(), moves))
 
 
 try:
@@ -220,6 +237,8 @@ try:
         engage([OUT_POSE, READY, SRDF]); returned(f"{tag}, after SRDF both_arms ready", lambda: call("release"))
         engage([OUT_POSE, FRONT]); returned(f"{tag}, from the order-sensitive pose", lambda: call("release"))
         engage([OUT_POSE, HARD]); returned(f"{tag}, from the sweep's worst pose", lambda: call("release"))
+        engage([OUT_POSE, TUCKED]); returned(f"{tag}, refused: tucked right arm", lambda: call("release"), moves=False)
+        engage([OUT_POSE, BEHIND]); returned(f"{tag}, refused: left arm behind the back", lambda: call("release"), moves=False)
         if sagging:
             engage([OUT_POSE]); returned(f"{tag}, after shoulders-out only", lambda: call("release"), moves=False)
             engage([OUT_POSE, READY])
@@ -227,7 +246,7 @@ try:
             returned(f"{tag}, release after link loss", lambda: call("release"))
             heart = start(["python3", f"{WS}/scripts/tools/g1_heartbeat.py"], "heartbeat2.log"); spin(3.0)
             engage([OUT_POSE, READY])
-            returned(f"{tag}, Ctrl-C once", lambda: os.killpg(b.pid, signal.SIGINT))
+            returned(f"{tag}, Ctrl-C once", lambda: os.killpg(b.pid, signal.SIGINT), bridge_exits=b)
             check("exit code 0", wait(lambda: b.poll() is not None, 15) and b.poll() == 0, f"({b.poll()})")
         stop(b)
 finally:

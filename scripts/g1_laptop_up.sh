@@ -8,7 +8,8 @@ WS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$WS/scripts/lib/procmgr.sh"
 LOOP=0; [ "${1:-}" = "--loopback" ] && LOOP=1
 pm_check_free laptop_launch || exit 1
-pm_check_free sim || { echo "g1_laptop_up: the simulator uses the same DDS domain: its tools would reach the real bridge. Stop it first." >&2; exit 1; }
+# (--loopback works on its own DDS domain and may run next to the simulator)
+[ $LOOP = 1 ] || pm_check_free sim || { echo "g1_laptop_up: the simulator uses the same DDS domain: its tools would reach the real bridge. Stop it first." >&2; exit 1; }
 mkdir -p "$WS/logs" "$PM_RUN"; LOG="$WS/logs/$(date +%Y%m%d_%H%M%S)_laptop_launch.log"
 if [ $LOOP = 1 ]; then
   SH=sim; PRE='export ROS_DOMAIN_ID=7; "$G1_WS/scripts/run_zenoh_laptop.sh" --test-laptop & '; ARGS="zenoh:=false use_rviz:=False"

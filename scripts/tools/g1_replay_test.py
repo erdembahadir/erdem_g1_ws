@@ -44,7 +44,18 @@ def stop(p, sig=signal.SIGINT, wait=20):
 
 
 def bridge(log, mode="dry"):
+    diag.clear()   # a previous bridge's last IDLE must not count
     return start(["bash", f"{WS}/docker/run_bridge_lowcmd.sh", mode, *HAND], log, stdin="live\n")
+
+
+def created(log, timeout=30):
+    """the bridge loads its collision model before it creates its publisher"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if "created" in open(f"{OUT}/{log}").read() and diag.get("state") == "IDLE":
+            return True
+        spin(0.1)
+    return False
 
 
 def check(name, ok, detail=""):
@@ -189,7 +200,20 @@ try:
     v = velocity(cmds)
     check("0.8 rad in 0.4 s is slowed to <= 0.5 rad/s", ok and v <= 0.51 and time.time() - t0 > 1.5, f"(max {v:.3f} rad/s, {time.time() - t0:.2f} s, '{res.error_string}')")
 
+    print("== release: return, damping content")
+    hist.clear(); cmds.clear(); call(release_c)
+    check("released to IDLE", wait_state("IDLE", 20))
+    t_rel = time.time() - t_play
+    spin(0.3)
+    d = [c for c in cmds if damping(c)]
+    check("damping: kp 0, kd 8 arms / 1 legs+waist, tau 0, mode 1, all 29 motors, >= 0.5 s, last message", d and damping(cmds[-1]) and d[-1][0] - d[0][0] >= 0.5, f"({len(d)} msgs, {damp_span():.2f} s)")
+    check("damping carries mode_machine and q = measured", {c[4] for c in d} == {meas["mm"]} and max(abs(a - b) for a, b in zip(d[-1][2], meas["q"])) < 0.05)
+    check("returned first (shoulders out, the other joints to the engage pose), <= 0.5 rad/s", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51 and t_rel < 25
+          and max(abs(a - b) for i, (a, b) in enumerate(zip([c for c in cmds if not damping(c)][-1][2], q_engage)) if i not in (16, 23)) <= 0.101)   # not the shoulder rolls
+
     print("== the arm is moved by hand (recorded)")
+    stop(p); spin(0.5); p = player("rp_play_moved.log", offset=14.0); t_play = time.time() - 14.0
+    spin(1.0); engage_ok("moved"); spin(0.2)
     spin(1.0)   # drain queued command messages before taking the reference
     held = list(cmds[-1][2])
     start_q = {j: js[j] for j in LJ}
@@ -205,15 +229,7 @@ try:
     ok, _ = send(LJ, [(1.0, [start_q[j] for j in LJ])])
     check("goal from the old state is rejected", not ok)
 
-    print("== release: return, damping content")
-    hist.clear(); cmds.clear(); call(release_c)
-    check("released to IDLE", wait_state("IDLE", 20))
-    spin(0.3)
-    d = [c for c in cmds if damping(c)]
-    check("damping: kp 0, kd 8 arms / 1 legs+waist, tau 0, mode 1, all 29 motors, >= 0.5 s, last message", d and damping(cmds[-1]) and d[-1][0] - d[0][0] >= 0.5, f"({len(d)} msgs, {damp_span():.2f} s)")
-    check("damping carries mode_machine and q = measured", {c[4] for c in d} == {meas["mm"]} and max(abs(a - b) for a, b in zip(d[-1][2], meas["q"])) < 0.05)
-    check("returned first (shoulders out, the other joints to the engage pose), <= 0.5 rad/s", any(s == "RETURNING" for _, s, _ in hist) and velocity(cmds) <= 0.51
-          and max(abs(a - b) for i, (a, b) in enumerate(zip([c for c in cmds if not damping(c)][-1][2], q_engage)) if i not in (16, 23)) <= 0.101)   # not the shoulder rolls
+    call(release_c); wait_state("IDLE", 10)   # still at the engage pose: nothing to return
 
     print("== Ctrl-C while engaged: damping on exit")
     stop(p); p = player("rp_play_sigint.log"); spin(3.0)   # from the start again
@@ -225,7 +241,7 @@ try:
     print("== the recording stops while engaged (stale /lowstate)")
     spin(1.0)
     b = bridge("rp_bridge2.log"); p = player("rp_play2.log")
-    wait_state("IDLE", 15); spin(3.5); engage_ok("stale")
+    check("bridge up again", created("rp_bridge2.log")); spin(0.5); engage_ok("stale")
     hist.clear(); cmds.clear(); os.killpg(p.pid, signal.SIGINT)
     check("DAMPING and IDLE", wait_state("IDLE", 8) and any(s == "DAMPING" for _, s, _ in hist) and not any(s == "RETURNING" for _, s, _ in hist) and damping(cmds[-1]),
           f"(damping {damp_span():.2f} s)")
@@ -234,7 +250,7 @@ try:
     print("== the recorded REAL L2+B press (bag t = 27.75 s) stops the bridge")
     spin(1.0)
     b = bridge("rp_bridge3.log"); p = player("rp_play3.log", offset=17.0)
-    wait_state("IDLE", 15); spin(3.5); engage_ok("estop"); cmds.clear()
+    check("bridge up for the L2+B case", created("rp_bridge3.log")); spin(0.5); engage_ok("estop"); cmds.clear()
     check("STOPPED by the recorded press", wait_state("STOPPED", 15))
     spin(1.5)
     check("only damping after it", bool(cmds) and damping(cmds[-1]) and 0.5 <= damp_span() <= 1.3, f"(damping {damp_span():.2f} s)")
