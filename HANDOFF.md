@@ -13,8 +13,41 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 ## State left behind
 - Orin `~/erdem_g1_ws`: deployed from 52ebd55 (later commits are docs only, see `.deployed_commit`). Image `erdem_g1:jazzy` includes the zenoh bridge; workspace built. Build containers there cannot reach github.com:443, hence `docker/vendor/` (do not change the Orin's Docker networking).
 
+## 2026-12-14 real-robot session
+Robot suspended, gravity comp scale 0.0, hands disabled. Orin deployed with `2c7ec00`; laptop side from the worktree `~/erdem_g1_ws_session` (same commit). Logs: `logs/real/20261214/` on the laptop (not in git).
+
+- Bridge ran in tmux session `erdem_g1` on the Orin host, so a dropped SSH session cannot signal it.
+- Double Ctrl-C through `tmux send-keys` + `docker exec`, dry bridge engaged: PASS (second signal 0.29 s after the first, `DAMPING now`, exit 0).
+- Mode release `ai` -> `''`, `/lowcmd` 995 -> 0 messages/s.
+- Remote monitor saw L2+B: PASS.
+- Live L2+B e-stop: PASS (STOPPED latched, second engage refused, forearm moved easily by hand). Restart with g1_down + g1_up worked.
+- Engage: |command - measured| <= 0.0019 rad.
+- Shoulders out with `g1_joint`: left measured 24.7 deg, right -21.1 deg (targets 48 / -27 not reached). `g1_pose --ready` was not run.
+- First RViz Plan -> Execute on the real arm worked (two left-arm trajectories, 39 s each; left roll reached 36 deg).
+- Ended with L2+B (damping 1.00 s), then Ctrl-C and g1_down. `foreign_messages` 0, max command velocity 0.491 rad/s.
+
+### Findings
+- Without gravity comp the arms sag below the command: shoulder roll 2.6 to 8.5 deg during the `g1_joint` steps; worst overall 0.177 rad (10.1 deg, left shoulder pitch, during an RViz move), about 70 % of the 0.25 rad abort limit.
+- `g1_joint` steps from the measured angle, so each step first pulls the command back by the sag. Later +10 deg steps gained only about 2 deg.
+- Laptop alias bug: `g1_engage` / `g1_release` print only the last (blank) line of the reply. Session workaround, in the control shell: `_g1_trigger() { timeout 15 ros2 service call "/g1_arm_bridge/$1" std_srvs/srv/Trigger | grep success; }`
+- Engage sent before `command publisher on /lowcmd created` is refused `not ready` (safe).
+- The left wrist roll reads about 0.01 rad past the URDF limit (-1.983 vs -1.972); the bridge clamps it and warns.
+
+### Next steps (in order)
+Without the robot:
+1. Fix the alias.
+2. `g1_joint` option to step from the commanded angle.
+3. Safe-return fix starting from `1806336` (timeboxed).
+4. Regression and full rehearsal.
+5. A tested commit.
+
+On the robot:
+1. Staged gravity comp, suspended with shoulders out: 0 -> 0.5 -> 1.0, comparing tau_est with the model and watching max_error. Define stop criteria beforehand.
+2. Shoulders to 48 / -27, `g1_pose --ready`, RViz per-arm moves.
+3. Tighten tolerances.
+
 ## In progress (WIP checkpoint 2026-12-14, NOT fully tested: do not deploy)
-The robot session of 2026-12-14 runs from a separate worktree at `2c7ec00`. Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
+The Orin still has `2c7ec00` (see the 2026-12-14 session below). Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
 
 Since `0f0e02c`:
 - Safe return now checks each arm's path for collisions before moving (`safe_return.hpp`): full return, else shoulder roll out only, else no powered motion; then kp ramps down. Loading the model adds ~1.2 s to bridge startup; the check takes median ~0.2 s, max ~5 s on the laptop (Orin: unknown).
