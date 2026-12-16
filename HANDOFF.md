@@ -47,6 +47,8 @@ On the robot:
 3. Tighten tolerances.
 
 ## In progress (WIP checkpoint 2026-12-14, NOT fully tested: do not deploy)
+- A, laptop alias bug: done, `e65dc2d` (test: `scripts/tools/g1_aliases_test.py`).
+- B, `g1_joint` inward dip: proposal pending, nothing implemented.
 The Orin still has `2c7ec00` (see the 2026-12-14 session below). Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
 
 Since `0f0e02c`:
