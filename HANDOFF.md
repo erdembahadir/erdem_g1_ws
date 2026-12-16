@@ -51,6 +51,7 @@ On the robot:
 - B, `g1_joint` inward dip: decided to wait for gravity comp, no safety-logic change. Add the read-only `cmd/<joint>` diagnostic with the next bridge change (safe return).
 - Recorder: `g1_up.sh` now also writes `logs/<stamp>_lowstate.csv.gz` and `_lowcmd.csv.gz` (all 29 motors, IMU, gains, tau ff, state, scale, tau_g; columns in `scripts/tools/g1_fulllog.py`, test `g1_recorder_test.py`). About 18 MB/min plus the old CSV's 10 MB/min. CPU on the Orin not measured yet (55 % of a laptop core, niced).
 - IK: `left_arm` / `right_arm` use pick_ik (was KDL, fallback commented in `kinematics.yaml`). **Needs `sudo apt install ros-jazzy-pick-ik` on the laptop**; `real.launch.py` refuses to start without it. Compare solvers: `scripts/tools/g1_ik_compare.py`.
+- `g1_pose --print-current` and `--xyz` beyond one call's limits (steps toward the target); operator steps under "Moving the palm to a point". Tested in `g1_pose_rehearsal.py`.
 The Orin still has `2c7ec00` (see the 2026-12-14 session below). Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
 
 Since `0f0e02c`:
@@ -148,6 +149,13 @@ Roles: A holds the remote and the power switch, B types. One command per step. O
 | 33 | Orin A | `sudo ./docker/g1_down.sh` | all stopped, recorder summary |
 | 34 | laptop | `exit` in the control shell | "launch stopped" |
 | 35 | Orin A | decide: `sudo ./docker/g1_tool.sh mode restore` (never tested) or leave damped and power off | |
+
+**Moving the palm to a point** (control shell, after 28, i.e. comp 1.0 and both arms at `--ready`):
+1. `g1_pose --arm left --print-current` prints the palm position in the `pelvis` frame (metres; x forward, y left, z up), ready to paste. Moves nothing.
+2. Pick a target by changing those numbers, e.g. 8 cm higher = add 0.080 to z: `g1_pose --arm left --xyz 0.230 0.250 0.100`
+3. Read the plan in RViz and in the terminal, `y`. If it prints `run the same command again`, run the same line again, until `TARGET REACHED`.
+4. Orientation stays as it is at each call. To pin one, add `--rpy R P Y` (degrees; `--print-current` prints it).
+5. `target is unreachable` / `too close to the body`: nothing was sent, pick another point. `TARGET REACHED` means within 1 cm: with comp off the sag is larger than that and it will keep asking to run again.
 
 **Stop criteria for the comp stages (21-26b):**
 - **L2+B at once:** a jerk, buzzing or oscillation, an arm still moving more than a few seconds after the 2 s ramp, or a hand heading for the body.

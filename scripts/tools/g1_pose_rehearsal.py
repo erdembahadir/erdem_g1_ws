@@ -116,6 +116,7 @@ def run_tool(label, args, answers="y\ny\n", expect=0, during=None, side=None, sh
     global track
     spin(1.5)
     side = side or args[args.index("--arm") + 1]
+    print(f"-- {label}", flush=True)
     p0, c0 = palm(side), geo.clearance(js, side)[0]
     track = [{}, {}, {}, {}]
     spin(0.3)
@@ -128,7 +129,7 @@ def run_tool(label, args, answers="y\ny\n", expect=0, during=None, side=None, sh
     print(f"== {label}: g1_pose_goal.py {' '.join(args)}")
     if show:
         for line in text.splitlines():
-            if re.search(r"move:|max joint disp|clearance to body|predicted|REJECTED|REACHED|error to goal|RETURNED|WARNING|measured max|Ctrl-C|touches|NOT moving", line):
+            if re.search(r"move:|target palm|of the way|max joint disp|clearance to body|predicted|REJECTED|REACHED|STEP DONE|error to goal|RETURNED|WARNING|measured max|Ctrl-C|touches|NOT moving", line):
                 print("      " + line.strip()[:210])
     check(f"{label}: exit {expect}", p.poll() == expect, f"(got {p.poll()})")
     measured(side, label)
@@ -136,6 +137,58 @@ def run_tool(label, args, answers="y\ny\n", expect=0, during=None, side=None, sh
     print(f"      ground truth: {side} palm moved ({step[0] * 100:+.1f}, {step[1] * 100:+.1f}, {step[2] * 100:+.1f}) cm, clearance {c0 * 100:.1f} -> {geo.clearance(js, side)[0] * 100:.1f} cm")
     track = None
     return text
+
+
+def point_targets():
+    """--print-current and --xyz, right arm, with gravity compensation on so that "reached" means reached"""
+    def scale(v):
+        p = start(["timeout", "30", "ros2", "param", "set", "/g1_arm_bridge", "gravity_comp_scale", v], f"gscale_{v}.log")
+        wait_for(lambda: p.poll() is not None, 40)
+        check(f"point targets: gravity_comp_scale {v}", wait_for(lambda: abs(float(diag.get("gravity_comp_scale", -1)) - float(v)) < 1e-6, 15))
+        spin(3)
+
+    def xyz(label, t, expect=0, rpy=None):
+        return run_tool(label, ["--arm", "right", "--xyz", *(f"{v:.3f}" for v in t), *(["--rpy", *(f"{v:.2f}" for v in rpy)] if rpy is not None else [])], answers="y\n", expect=expect)
+
+    def refused(label, t, message, rpy=None):
+        before = dict(cmd)
+        text = xyz(label, t, expect=1, rpy=rpy)
+        check(f"{label}: refused as '{message}', before any plan", message in text and "PLAN (" not in text)
+        check(f"{label}: nothing was sent", max(abs(cmd[k] - before[k]) for k in NAMES) < 1e-6)
+
+    scale("1.0")
+    text = run_tool("print current", ["--arm", "right", "--print-current"], answers="")
+    m = re.search(r"--xyz (\S+) (\S+) (\S+)", text)
+    check("print current: names the frame and matches the palm", "frame: pelvis" in text and m is not None
+          and max(abs(float(v) - w) for v, w in zip(m.groups(), palm("right").translation)) < 0.005)
+
+    text = xyz("target reachable in one call", palm("right").translation + (0.03, -0.02, 0.03))
+    check("target reachable in one call: TARGET REACHED", "TARGET REACHED" in text and "run the same command again" not in text)
+
+    rot = P.pin.rpy.matrixToRpy(palm("right").rotation) * 180 / math.pi
+    target = palm("right").translation + (0.09, -0.06, 0.10)
+    for call in range(1, 7):
+        before = palm("right").translation
+        text = xyz(f"target in several calls, call {call}", target, rpy=rot)
+        moved = float(((palm("right").translation - before) ** 2).sum() ** 0.5)
+        check(f"target in several calls, call {call}: moved {moved * 100:.1f} cm, within the per-call limit", moved <= P.MAX_TRANSLATION + 0.01)
+        if call == 1:
+            check("target in several calls: the first call says to run it again", "run the same command again" in text and "TARGET REACHED" not in text)
+        if "TARGET REACHED" in text or "REJECTED" in text:
+            break
+    err = float(((palm("right").translation - target) ** 2).sum() ** 0.5)
+    check("target in several calls: reached", "TARGET REACHED" in text and err <= 0.015, f"({call} calls, {err * 1000:.1f} mm)")
+
+    refused("target unreachable", (1.20, -0.20, 0.30), "target is unreachable")
+    for roll in range(45, -30, -1):   # a palm pose the arm can take, with the hand 0.5-3.5 cm from the body
+        q = dict(js, **dict(zip(P.arm_joints("right"), [0.0, -roll / 100, 0.0, 0.9, 0.0, 0.0, 0.0])))
+        c = geo.clearance(q, "right")[0]
+        if 0.005 < c < 0.035:
+            break
+    check("target too close: found a test pose", 0.005 < c < 0.035, f"({c * 100:.1f} cm)")
+    close = geo.pose(q, "right_hand_palm_link")
+    refused("target too close to the body", close.translation, "too close to the body", rpy=P.pin.rpy.matrixToRpy(close.rotation) * 180 / math.pi)
+    scale("0.0")
 
 
 def clear_hips():
@@ -203,7 +256,6 @@ try:
     if not GC:
         run_tool("too far", ["--arm", "left", "--dxyz", "0", "0", "15"], expect=1)
         run_tool("rotation too large", ["--arm", "right", "--drpy", "0", "0", "30"], expect=1)
-        run_tool("absolute too far", ["--arm", "right", "--xyz", "0.35", "-0.2", "0.2"], expect=1)
         run_tool("not confirmed", ["--arm", "left", "--dxyz", "0", "0", "3"], answers="n\n", expect=1)
         run_tool("unsafe-limits plan only", ["--arm", "left", "--dxyz", "0", "0", "13", "--unsafe-limits", "--plan-only"], expect=0)
 
@@ -237,6 +289,7 @@ try:
             spin(0.5); hold = dict(cmd); spin(2.0)
             check("Ctrl-C: command frozen, still ACTIVE", max(abs(cmd[k] - hold[k]) for k in NAMES) < 1e-6 and diag["state"] == "ACTIVE")
         run_tool("Ctrl-C mid-motion", ["--arm", "left", "--dxyz", "0", "-4", "3"], expect=1, during=interrupt)
+        point_targets()
 
     check("release from the laptop side", laptop_service("release") and wait_for(lambda: diag.get("state") == "IDLE", 40))
 finally:
