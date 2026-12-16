@@ -29,6 +29,7 @@ Visualization Manager:
         Scene Alpha: 1
       Scene Robot:
         Robot Alpha: 0.5
+      MoveIt_Allow_Approximate_IK: true
       Value: true
   Global Options:
     Fixed Frame: world

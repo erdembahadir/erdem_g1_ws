@@ -1,8 +1,28 @@
-left_arm:
-  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
-  kinematics_solver_search_resolution: 0.005
+# pick_ik (apt: ros-jazzy-pick-ik). KDL flipped the elbow / wrist on small moves from the hanging pose; compare with scripts/tools/g1_ik_compare.py.
+# both_arms needs no entry: it uses the solvers of its two subgroups.
+# minimal_displacement_weight w and cost_threshold c belong together: a solution is only accepted if w * |dq| / 7 < c, so c = w * 0.5 / 7
+# caps the joint change (2-norm, from the seed) at 0.5 rad, so no single joint can jump further than that. Change both or neither.
+# approximate_solution_joint_threshold applies to approximate queries (RViz "Approx IK Solutions"): no joint further than 0.5 rad from the seed.
+left_arm: &pick_ik
+  kinematics_solver: pick_ik/PickIkPlugin
   kinematics_solver_timeout: 0.05
-right_arm:
-  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
-  kinematics_solver_search_resolution: 0.005
-  kinematics_solver_timeout: 0.05
+  mode: global
+  position_scale: 1.0
+  rotation_scale: 0.3
+  position_threshold: 0.001
+  orientation_threshold: 0.01
+  minimal_displacement_weight: 0.01
+  cost_threshold: 0.000714
+  approximate_solution_joint_threshold: 0.5
+  approximate_solution_cost_threshold: 0.000714
+right_arm: *pick_ik
+
+# Fallback, previous solver (replace everything above with these lines):
+# left_arm:
+#   kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
+#   kinematics_solver_search_resolution: 0.005
+#   kinematics_solver_timeout: 0.05
+# right_arm:
+#   kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
+#   kinematics_solver_search_resolution: 0.005
+#   kinematics_solver_timeout: 0.05

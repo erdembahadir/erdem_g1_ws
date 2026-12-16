@@ -7,6 +7,7 @@ Also starts scripts/tools/g1_heartbeat.py: closing this launch (or the link) mak
 import itertools
 import os
 
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
 from launch.conditions import IfCondition
@@ -22,6 +23,12 @@ SCALING = 0.1   # default MoveIt velocity AND acceleration scaling on the real r
 
 def generate_launch_description():
     cfg = MoveItConfigsBuilder("g1", package_name="g1_moveit_config").planning_pipelines(pipelines=["ompl"]).to_moveit_configs()
+    kinematics = cfg.robot_description_kinematics["robot_description_kinematics"]
+    if any(g.get("kinematics_solver", "").startswith("pick_ik/") for g in kinematics.values()):
+        try:   # without the plugin move_group starts anyway, with no IK at all
+            get_package_prefix("pick_ik")
+        except PackageNotFoundError:
+            raise RuntimeError("kinematics.yaml uses pick_ik, which is not installed. Run: sudo apt install ros-jazzy-pick-ik   (or switch kinematics.yaml to the KDL fallback at its end)")
     for name, lim in cfg.joint_limits["robot_description_planning"]["joint_limits"].items():
         if "_hand_" not in name and lim.get("max_velocity", 0.0) > MAX_VEL:
             lim["max_velocity"] = MAX_VEL
