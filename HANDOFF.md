@@ -50,6 +50,7 @@ On the robot:
 - A, laptop alias bug: done, `e65dc2d` (test: `scripts/tools/g1_aliases_test.py`).
 - B, `g1_joint` inward dip: decided to wait for gravity comp, no safety-logic change. Add the read-only `cmd/<joint>` diagnostic with the next bridge change (safe return).
 - Recorder: `g1_up.sh` now also writes `logs/<stamp>_lowstate.csv.gz` and `_lowcmd.csv.gz` (all 29 motors, IMU, gains, tau ff, state, scale, tau_g; columns in `scripts/tools/g1_fulllog.py`, test `g1_recorder_test.py`). About 18 MB/min plus the old CSV's 10 MB/min. CPU on the Orin not measured yet (55 % of a laptop core, niced).
+- IK: `left_arm` / `right_arm` use pick_ik (was KDL, fallback commented in `kinematics.yaml`). **Needs `sudo apt install ros-jazzy-pick-ik` on the laptop**; `real.launch.py` refuses to start without it. Compare solvers: `scripts/tools/g1_ik_compare.py`.
 The Orin still has `2c7ec00` (see the 2026-12-14 session below). Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
 
 Since `0f0e02c`:
