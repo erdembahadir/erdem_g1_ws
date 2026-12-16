@@ -4,7 +4,10 @@ bridge engaged. Publishes no command topic: execution goes through move_group to
 
   g1_pose_goal.py --arm left  --dxyz 0 0 5                 palm 5 cm up (cm, pelvis axes: x forward, y left, z up)
   g1_pose_goal.py --arm right --drpy 0 10 0                rotate the palm 10 deg about the pelvis y axis, position unchanged
-  g1_pose_goal.py --arm left  --xyz 0.25 0.2 0.1 [--rpy 0 0 0]   absolute (metres; rpy in DEGREES; without --rpy the orientation is kept)
+  g1_pose_goal.py --arm left  --xyz 0.25 0.2 0.1 [--rpy 0 0 0]   absolute (metres; rpy in DEGREES; without --rpy the orientation is kept).
+                                           A target further than one call allows: one step toward it, then "run the same command again".
+                                           An unreachable target, or one too close to the body, is refused before the first step.
+  g1_pose_goal.py --arm left  --print-current   where the palm is now, in --frame (default pelvis). Reads /joint_states only, moves nothing.
   g1_pose_goal.py --arm left  --ready      one step toward the bent-elbow working posture, within the limits below; repeat until it says so.
                                            (From a hanging, straight arm a few cm of palm motion needs a large elbow motion: start here.)
   options: --frame pelvis|torso_link   --repeat-back   --plan-only   --unsafe-limits
@@ -23,6 +26,7 @@ from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import PoseStamped
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import MotionPlanRequest, MoveItErrorCodes, PlanningOptions
+from sensor_msgs.msg import JointState
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from g1_moveit_test import CODES, T
@@ -34,6 +38,7 @@ MAX_JOINT = 0.5                        # rad, any joint, anywhere along the plan
 MIN_CLEARANCE = 0.05                   # m, hand (palm + fingers) to torso / pelvis / waist / head / legs
 SCALING = 0.1                          # MoveIt velocity and acceleration scaling
 READY = {"left": [0.0, 0.45, 0.0, 0.3, 0.0, 0.0, 0.0], "right": [0.0, -0.45, 0.0, 0.3, 0.0, 0.0, 0.0]}   # ARM order, rad
+TARGET_DONE = (0.01, math.radians(3.0))   # --xyz: a last step that ends this close to the target is reported as reached
 READY_DONE = 0.15                      # rad: without gravity compensation the arm settles about 0.1 rad short of the command
 ARM = ["shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw"]
 BODY = ("pelvis", "waist", "torso", "head", "logo", "hip", "knee", "ankle")
@@ -69,6 +74,37 @@ class Geometry:
             if self.model.existJointName(n):
                 q[self.model.joints[self.model.getJointId(n)].idx_q] = v
         return q
+
+    def reach(self, joints, side, goal, frame, tries=80):
+        """Can the palm get to `goal` at all? Multi-start least-squares IK, independent of MoveIt's solver (which only looks near its seed).
+        None: no solution inside the joint limits. Otherwise the largest hand-to-body clearance [m] among the solutions found."""
+        m, d = self.model, self.data
+        fid, base = m.getFrameId(f"{side}_hand_palm_link"), m.getFrameId(frame)
+        ids = [m.joints[m.getJointId(n)] for n in arm_joints(side)]
+        iq, iv = [j.idx_q for j in ids], [j.idx_v for j in ids]
+        lo, hi = m.lowerPositionLimit[iq], m.upperPositionLimit[iq]
+        q = self.q(joints)
+        pin.framesForwardKinematics(m, d, q)
+        target = d.oMf[base] * goal
+        rng = np.random.default_rng(0)
+        best, found = None, 0
+        for k in range(tries):
+            if k:
+                q[iq] = rng.uniform(lo, hi)
+            for _ in range(150):
+                pin.framesForwardKinematics(m, d, q)
+                err = pin.log6(d.oMf[fid].actInv(target)).vector
+                if np.linalg.norm(err[:3]) < 1e-3 and np.linalg.norm(err[3:]) < 1e-2:
+                    sol = dict(joints, **dict(zip(arm_joints(side), q[iq])))
+                    c = self.clearance(sol, side)[0]
+                    best, found = c if best is None else max(best, c), found + 1
+                    break
+                J = pin.computeFrameJacobian(m, d, q, fid, pin.LOCAL)[:, iv]
+                step = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), err)
+                q[iq] = np.clip(q[iq] + step / max(1.0, np.abs(step).max() / 0.3), lo, hi)
+            if best is not None and (best >= MIN_CLEARANCE or found >= 12):
+                break
+        return best
 
     def pose(self, joints, link, frame="pelvis"):
         pin.framesForwardKinematics(self.model, self.data, self.q(joints))
@@ -159,7 +195,24 @@ class Tool:
         print(f"  WARNING, limit overridden (--unsafe-limits): {message}")
 
     def solve_ik(self, goal, start):
-        """Several seeded IK calls (collision aware); keep the solution closest to the current joints."""
+        """IK for `goal`, near the current joints. The solver caps how far one solve may go from its seed: a larger move is solved in
+        increments, each seeded with the previous solution. The plan to the result is still checked as a whole (MAX_JOINT)."""
+        try:
+            return self.solve_near(goal, start)
+        except Rejected:
+            current = self.geo.pose(start, self.link, self.a.frame)
+            n = math.ceil(max(np.linalg.norm(goal.translation - current.translation) / 0.025, rotation_angle(current.rotation, goal.rotation) / math.radians(5.0)))
+            if n < 2:
+                raise
+            rot, seed = pin.log3(current.rotation.T @ goal.rotation), dict(start)
+            for k in range(1, n + 1):
+                via = pin.SE3(current.rotation @ pin.exp3(k / n * rot), current.translation + k / n * (goal.translation - current.translation))
+                solution = self.solve_near(via, seed)
+                seed.update(solution)
+            return solution
+
+    def solve_near(self, goal, start):
+        """Several seeded IK calls (collision aware); keep the solution closest to the seed."""
         ps = PoseStamped()
         ps.header.frame_id = self.a.frame
         ps.pose.position.x, ps.pose.position.y, ps.pose.position.z = (float(v) for v in goal.translation)
@@ -306,6 +359,26 @@ class Tool:
         left = max(abs(t - self.joints[n]) for n, t in zip(self.names, READY[self.side]))
         print(f"STEP DONE: {left:.3f} rad from the working posture" + ("" if left <= READY_DONE else ": run the same command again"))
 
+    def step_toward(self, current, target, start):
+        """The largest part of the way to `target` that fits the per-call limits and has an IK solution inside the joint limit."""
+        dist, angle = float(np.linalg.norm(target.translation - current.translation)), rotation_angle(current.rotation, target.rotation)
+        s = min(1.0, (MAX_TRANSLATION - 0.002) / max(dist, 1e-9), (MAX_ROTATION - math.radians(0.5)) / max(angle, 1e-9))
+        if dist <= MAX_TRANSLATION and angle <= MAX_ROTATION:
+            s = 1.0
+        rot = pin.log3(current.rotation.T @ target.rotation)
+        why = None
+        while s * max(dist / 0.005, angle / math.radians(1.0)) >= 1.0 or s == 1.0:   # down to steps of 5 mm / 1 deg
+            goal = pin.SE3(current.rotation @ pin.exp3(s * rot), current.translation + s * (target.translation - current.translation))
+            try:
+                sol = self.solve_ik(goal, start)
+                if max(abs(sol[n] - start[n]) for n in self.names) <= MAX_JOINT - 0.02:
+                    return goal, sol, s
+                why = f"even a short step needs more than {MAX_JOINT} rad in one joint"
+            except Rejected as e:
+                why = str(e)
+            s *= 0.6
+        raise Rejected(f"no step toward the target from here: {why}. Try an intermediate target, or --ready first")
+
     def run(self):
         a = self.a
         if a.ready:
@@ -314,12 +387,24 @@ class Tool:
         start_arm = {n: start_joints[n] for n in self.names}
         current = self.geo.pose(start_joints, self.link, a.frame)
         goal = self.goal_pose(current)
+        target, solution = None, None
+        if a.xyz is not None and not a.unsafe_limits:
+            target = goal
+            print(f"frame: {a.frame}   link: {self.link}\n  target palm:  {fmt_pose(target)}")
+            clear = self.geo.reach(start_joints, self.side, target, a.frame)
+            if clear is None:
+                raise Rejected("target is unreachable: no arm configuration inside the joint limits puts the palm there with this orientation")
+            if clear < MIN_CLEARANCE:
+                raise Rejected(f"target is too close to the body: the best arm configuration found leaves {max(clear, 0.0) * 100:.1f} cm hand clearance, limit {MIN_CLEARANCE * 100:.0f} cm")
+            goal, solution, fraction = self.step_toward(current, target, start_joints)
+            if fraction < 1.0:
+                print(f"  further than one call allows: this step goes {fraction * 100:.0f} % of the way")
         dist, angle = float(np.linalg.norm(goal.translation - current.translation)), rotation_angle(current.rotation, goal.rotation)
         print(f"frame: {a.frame}   link: {self.link}\n  current palm: {fmt_pose(current)}\n  goal palm:    {fmt_pose(goal)}"
               f"\n  move: {dist * 100:.1f} cm, {math.degrees(angle):.1f} deg   bridge state: {self.diag.get('state')}, dry_run {self.diag.get('dry_run')}")
         self.limit(dist > MAX_TRANSLATION + 1e-6, f"move of {dist * 100:.1f} cm, limit {MAX_TRANSLATION * 100:.0f} cm")
         self.limit(angle > MAX_ROTATION + 1e-6, f"rotation of {math.degrees(angle):.1f} deg, limit {math.degrees(MAX_ROTATION):.0f} deg")
-        trajectory = self.plan(self.solve_ik(goal, start_joints))
+        trajectory = self.plan(solution if solution is not None else self.solve_ik(goal, start_joints))
         self.check_and_show(trajectory, "to goal")
         if a.plan_only:
             return
@@ -330,6 +415,13 @@ class Tool:
         step = got.translation - current.translation
         print(f"REACHED: {fmt_pose(got)}\n  error to goal: {np.linalg.norm(got.translation - goal.translation) * 1000:.1f} mm, "
               f"{math.degrees(rotation_angle(got.rotation, goal.rotation)):.1f} deg; palm moved ({step[0] * 100:+.1f}, {step[1] * 100:+.1f}, {step[2] * 100:+.1f}) cm")
+        if target is not None:
+            d, r = float(np.linalg.norm(got.translation - target.translation)), rotation_angle(got.rotation, target.rotation)
+            if fraction == 1.0 and d <= TARGET_DONE[0] and (a.rpy is None or r <= TARGET_DONE[1]):
+                print("TARGET REACHED")
+            else:
+                again = "" if a.rpy is not None else f"   (orientation is kept as it is at each call; to pin it add --rpy {' '.join(f'{v:.1f}' for v in np.degrees(pin.rpy.matrixToRpy(target.rotation)))})"
+                print(f"STEP DONE: {d * 100:.1f} cm from the target: run the same command again{again if fraction < 1.0 and r > math.radians(1.0) else ''}")
         if a.repeat_back:
             self.spin(1.0)
             back = self.plan(start_arm)
@@ -340,6 +432,22 @@ class Tool:
             print(f"RETURNED: max joint difference to the start {max(abs(self.joints[n] - start_arm[n]) for n in self.names):.3f} rad")
 
 
+def print_current(a):
+    node = rclpy.create_node("g1_pose_print")
+    joints = {}
+    node.create_subscription(JointState, "/joint_states", lambda m: joints.update(zip(m.name, m.position)), 10)
+    need, end = set(arm_joints(a.arm)), time.time() + 10
+    while not need <= set(joints) and time.time() < end:
+        rclpy.spin_once(node, timeout_sec=0.1)
+    node.destroy_node()
+    if not need <= set(joints):
+        raise Rejected("no /joint_states: is the bridge running and the link up?")
+    m = Geometry().pose(joints, f"{a.arm}_hand_palm_link", a.frame)
+    rpy = np.degrees(pin.rpy.matrixToRpy(m.rotation))
+    print(f"frame: {a.frame} (x forward, y left, z up)   link: {a.arm}_hand_palm_link\n  current palm: {fmt_pose(m)}")
+    print(f"  as a target:  --arm {a.arm} --xyz {' '.join(f'{v:.3f}' for v in m.translation)}      with this orientation: --rpy {' '.join(f'{v:.1f}' for v in rpy)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--arm", required=True, choices=["left", "right"])
@@ -348,20 +456,21 @@ def main():
     ap.add_argument("--dxyz", nargs=3, type=float, metavar=("DX", "DY", "DZ"), help="relative, CM, in --frame axes")
     ap.add_argument("--drpy", nargs=3, type=float, metavar=("DR", "DP", "DY"), help="relative rotation, DEG, about --frame axes")
     ap.add_argument("--ready", action="store_true", help="one limited step toward the working posture")
+    ap.add_argument("--print-current", action="store_true", help="print the palm pose in --frame and exit; moves nothing")
     ap.add_argument("--frame", default="pelvis", choices=["pelvis", "torso_link"])
     ap.add_argument("--repeat-back", action="store_true")
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--unsafe-limits", action="store_true")
     a = ap.parse_args()
     absolute, relative = a.xyz is not None or a.rpy is not None, a.dxyz is not None or a.drpy is not None
-    if (absolute + relative + a.ready) != 1 or (a.rpy is not None and a.xyz is None) or (a.ready and a.repeat_back):
-        ap.error("give exactly one of --xyz [--rpy], --dxyz / --drpy, --ready")
+    if (absolute + relative + a.ready + a.print_current) != 1 or (a.rpy is not None and a.xyz is None) or ((a.ready or a.print_current) and a.repeat_back):
+        ap.error("give exactly one of --xyz [--rpy], --dxyz / --drpy, --ready, --print-current")
     if not all(math.isfinite(v) for g in (a.xyz, a.rpy, a.dxyz, a.drpy) if g for v in g):
         ap.error("goal values must be finite numbers")
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)   # Ctrl-C is ours: it has to cancel a running motion
     code = 0
     try:
-        Tool(a).run()
+        print_current(a) if a.print_current else Tool(a).run()
     except Rejected as e:
         print(f"REJECTED: {e}")
         code = 1
