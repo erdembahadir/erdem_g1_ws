@@ -138,7 +138,7 @@ try:
     f = fjt.send_goal_async(goal)
     check("trajectory running", wait(f.done, 10) and f.result().accepted)
     rc, out, _ = alias("g1_gscale 0.5")
-    check("gscale refused", rc == 1 and out == ["gscale 0.5: successful=False  a trajectory is running: change gravity_comp_scale while holding still"])
+    check("gscale refused", rc == 1 and len(out) == 1 and out[0].startswith("gscale 0.5: successful=False  a trajectory is running: change ") and out[0].endswith(" while holding still"))   # the wording differs between bridge versions
     c = f.result().cancel_goal_async()
     check("trajectory canceled", wait(c.done, 10) and wait(lambda: diag.get("active_controllers") == "", 10))
 
