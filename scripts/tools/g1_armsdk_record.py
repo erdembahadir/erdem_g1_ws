@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Passive recorder for arm_sdk and lowcmd runs (subscribes only): the command topic, /g1_arm_bridge/diagnostics, /lowstate and the /arm_sdk and
 /lowcmd publisher counts. For lowcmd topics "weight" is the gain ramp (left shoulder kp / 40) and damping samples (kp 0) are reported apart.
+With --csv it also runs g1_fulllog.py next to it: all 29 motors, IMU, gains, feed-forward torque, bridge state, in <file without _record.csv>_low{state,cmd}.csv.gz.
 Usage: g1_armsdk_record.py [--topic /arm_sdk_dryrun | /lowcmd_dryrun] [--csv file]   Stop with Ctrl-C (or SIGTERM): prints the summary."""
-import argparse, signal, sys, time
+import argparse, os, signal, subprocess, sys, time
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -14,6 +15,12 @@ ap.add_argument("--topic", default="/arm_sdk_dryrun")
 ap.add_argument("--csv")
 a = ap.parse_args()
 LOWCMD = "lowcmd" in a.topic
+full = None
+if a.csv:   # own session: it is stopped by closing its stdin, not by our signals, and it ends by itself if we die
+    prefix = a.csv[:-4] if a.csv.endswith(".csv") else a.csv
+    prefix = prefix[:-7] if prefix.endswith("_record") else prefix
+    full = subprocess.Popen([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "g1_fulllog.py"), "--topic", a.topic, "--prefix", prefix],
+                            stdin=subprocess.PIPE, start_new_session=True)
 JOINTS = ["waist_yaw", "waist_roll", "waist_pitch"] + [f"{s}_{j}" for s in ("L", "R") for j in ("sh_pitch", "sh_roll", "sh_yaw", "elbow", "wr_roll", "wr_pitch", "wr_yaw")]
 rclpy.init()
 n = rclpy.create_node("g1_armsdk_record")
@@ -65,6 +72,8 @@ try:
 except (KeyboardInterrupt, ExternalShutdownException):
     pass
 signal.signal(signal.SIGINT, signal.SIG_IGN)
+if full:
+    full.stdin.close()   # it finishes its files while we compute the summary
 print("\n===== summary")
 print(f"messages on {a.topic}: {len(cmds)}")
 if rx_errors:
@@ -115,3 +124,10 @@ if a.csv and cmds:
         for c in cmds:
             f.write(",".join(f"{v:.6f}" for v in [c[0], c[1], *c[2], *(c[3] or [float('nan')] * 17)]) + "\n")
     print("csv:", a.csv)
+if full:
+    try:
+        if full.wait(8) != 0:
+            print(f"full log: FAILED (exit {full.returncode}), see above")
+    except subprocess.TimeoutExpired:
+        full.terminate()
+        print("full log: did not finish in 8 s, sent SIGTERM")
