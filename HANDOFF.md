@@ -36,26 +36,26 @@ Robot suspended, gravity comp scale 0.0, hands disabled. Orin deployed with `2c7
 ### Next steps (in order)
 Without the robot:
 1. Fix the alias.
-2. `g1_joint` option to step from the commanded angle.
+2. ~~`g1_joint` option to step from the commanded angle~~ (waiting for gravity comp).
 3. Safe-return fix starting from `1806336` (timeboxed).
 4. Regression and full rehearsal.
 5. A tested commit.
 
 On the robot:
-1. Staged gravity comp, suspended with shoulders out: 0 -> 0.5 -> 1.0, comparing tau_est with the model and watching max_error. Define stop criteria beforehand.
+1. Staged gravity comp, suspended: shoulders out as far as comp off allows, then 0 -> 0.5 -> 1.0, comparing tau_est with the model and watching max_error (steps and stop criteria: "Next robot session", 19-26b).
 2. Shoulders to 48 / -27, `g1_pose --ready`, RViz per-arm moves.
 3. Tighten tolerances.
 
 ## In progress (WIP checkpoint 2026-12-14, NOT fully tested: do not deploy)
 - A, laptop alias bug: done, `e65dc2d` (test: `scripts/tools/g1_aliases_test.py`).
-- B, `g1_joint` inward dip: proposal pending, nothing implemented.
+- B, `g1_joint` inward dip: decided to wait for gravity comp, no safety-logic change. Add the read-only `cmd/<joint>` diagnostic with the next bridge change (safe return).
+- Recorder: `g1_up.sh` now also writes `logs/<stamp>_lowstate.csv.gz` and `_lowcmd.csv.gz` (all 29 motors, IMU, gains, tau ff, state, scale, tau_g; columns in `scripts/tools/g1_fulllog.py`, test `g1_recorder_test.py`). About 18 MB/min plus the old CSV's 10 MB/min. CPU on the Orin not measured yet (55 % of a laptop core, niced).
 The Orin still has `2c7ec00` (see the 2026-12-14 session below). Never use its release / Ctrl-C once / g1_down with the arms raised (hands into the hips); end with L2+B.
 
 Since `0f0e02c`:
 - Safe return now checks each arm's path for collisions before moving (`safe_return.hpp`): full return, else shoulder roll out only, else no powered motion; then kp ramps down. Loading the model adds ~1.2 s to bridge startup; the check takes median ~0.2 s, max ~5 s on the laptop (Orin: unknown).
 - Passed on this code: `g1_return_test.py`, params whitelist (213 checks), e-stop (extended), lowcmd, link, replay, gravity scale, zenoh dry run, tracking, armsdk, none mode, guard, MoveIt, bridge safety. (The return test ran before the last change, which only added rejection log lines.)
 - **Open:** `g1_return_geometry.py --poses 600`: 1 of 3601 chosen paths judged unsafe. The start pose has the left hand 4 cm inside the pelvis model (physically impossible); the path leaves it, dips again from -1.0 to -2.1 cm, and the bridge's coarser sampling (0.03 rad vs 0.02) steps over the first peak. Not fixed.
-- **Not run:** `g1_session_rehearsal.py` (new), so the session scripts with their stand-ins (`fake_orin/`, `fake_motion_switcher.py`) and `g1_group_goal.py` are untested.
 - README / HANDOFF instructions below are NOT updated for any of this.
 
 ### Older notes (2026-12-11)
@@ -128,14 +128,16 @@ Roles: A holds the remote and the power switch, B types. One command per step. O
 | 16 | Orin A | `sudo ./docker/g1_down.sh` | bridge, recorder, zenoh stopped |
 | 17 | Orin A | `sudo ./docker/g1_up.sh live` | "startup check passed" |
 | 18 | control | `g1_engage` | success (wait ~6 s for the heartbeat if refused) |
-| 19 | control | `g1_joint --joint left_shoulder_roll_joint --deg 10 --stay` | arm moves outward only; repeat until measured >= 48 deg (4+ times) |
-| 20 | control | `g1_joint --joint right_shoulder_roll_joint --deg -10 --stay` | repeat until measured <= -27 deg (2+ times) |
+| 19 | control | `g1_joint --joint left_shoulder_roll_joint --deg 10 --stay` | arm moves outward only. Comp is off, so **do not chase 48 deg**: repeat until a step gains less than ~3 deg (2026-12-14: about 24.7 deg) and stay there |
+| 20 | control | `g1_joint --joint right_shoulder_roll_joint --deg -10 --stay` | same, towards -27 (2026-12-14: about -21.1 deg). Hands clear of the body on both sides, else stop: 32 A |
 | 21 | control | `g1_gscale 0.0` | accepted |
-| 22 | Orin B | `sudo ./docker/g1_tool.sh gravity` (arms still) | CONSISTENT (no SIGN / MAG). **Otherwise stay at 0.0 and go to 27** |
-| 23 | control | `g1_gscale 0.5` (wait 5 s) | arms rise a little, no jerk |
-| 24 | Orin B | `sudo ./docker/g1_tool.sh gravity` | CONSISTENT. **Otherwise `g1_gscale 0.0`, go to 27** |
-| 25 | control | `g1_gscale 1.0` (wait 5 s) | arms rise to about the commanded angles |
-| 26 | Orin B | `sudo ./docker/g1_tool.sh gravity` | CONSISTENT. **Otherwise `g1_gscale 0.0`** and continue |
+| 22 | Orin B | `sudo ./docker/g1_tool.sh gravity` (arms still) | CONSISTENT (no SIGN / MAG). **Otherwise stay at 0.0 and go to 32** |
+| 23 | control | `g1_gscale 0.5` (wait 5 s, thumb on L2+B; at the roll reached in 19-20) | arms rise a little, no jerk |
+| 24 | Orin B | `sudo ./docker/g1_tool.sh gravity` | CONSISTENT. **Otherwise `g1_gscale 0.0`, go to 32** |
+| 25 | control | `g1_gscale 1.0` (wait 5 s, thumb on L2+B) | arms rise to about the commanded angles |
+| 26 | Orin B | `sudo ./docker/g1_tool.sh gravity` | CONSISTENT. **Otherwise `g1_gscale 0.0`, go to 32** |
+| 26a | control | `g1_joint --joint left_shoulder_roll_joint --deg 10 --stay` | with comp 1.0: repeat until measured >= 48 deg (none if 25 already lifted it there) |
+| 26b | control | `g1_joint --joint right_shoulder_roll_joint --deg -10 --stay` | with comp 1.0: repeat until measured <= -27 deg. **Do not start 27 before 26a and 26b are both reached** |
 | 27 | control | `g1_pose --arm left --ready` | read plan, `y`; repeat until "from the working posture" with no "run again" (about 7). If REJECTED: stop, more shoulder roll |
 | 28 | control | `g1_pose --arm right --ready` | same (about 5) |
 | 29 | RViz | group `left_arm`, move marker a few cm, **Plan**, inspect, **Execute** (never Plan & Execute) | only the left arm, hand away from the body |
@@ -146,7 +148,13 @@ Roles: A holds the remote and the power switch, B types. One command per step. O
 | 34 | laptop | `exit` in the control shell | "launch stopped" |
 | 35 | Orin A | decide: `sudo ./docker/g1_tool.sh mode restore` (never tested) or leave damped and power off | |
 
-Rehearsed on the laptop with a fake robot that follows commands perfectly (no sag, no contact, no remote hardware): steps 14, 19-20, 27-28, 31 and 33, **with the bridge as of commit 2c7ec00 (old return)**; step 32 B (safe release), the gravity steps 22-26 and RViz clicking were not rehearsed. See "In progress" first. On the real robot the arms sag (about 0.1 rad expected with the shoulders out): tracking abort is 0.25 rad.
+**Stop criteria for the comp stages (21-26b):**
+- **L2+B at once:** a jerk, buzzing or oscillation, an arm still moving more than a few seconds after the 2 s ramp, or a hand heading for the body.
+- **`g1_gscale 0.0`, go to 32:** gravity check not CONSISTENT (SIGN or MAG on any joint, or no verdict), an arm sinks when the scale goes up, or `max_error_rad` in `g1_diag` is larger after a stage than before it.
+- **L2+B, end the session:** TRACKING_ABORT at any point. Do not re-engage to continue the stages.
+- **Stop stepping (26a / 26b):** a `g1_joint` step that fails or does not move the arm outward. Do not repeat it; go to 32.
+
+Rehearsed 2026-12-16 in MuJoCo with `g1_session_rehearsal.py` (session scripts with stand-ins, this order incl. 19-26b, 27-28, 31, 32 B, 33): all pass; comp off the left shoulder stalls at 41 deg (known), and at scale 1.0 the arms rose to +49 / -34 deg without further steps. The gravity check judged only 2 joints at 0.0 and 0.5 and 3 at 1.0. Not rehearsed: RViz clicking, real contact, the real remote. On the real robot the sag is larger: tracking abort is 0.25 rad.
 
 ### Abort
 - Any surprise: **L2+B** (once step 10 and 15 passed), else **Ctrl-C twice** in the bridge terminal, or the power switch.
