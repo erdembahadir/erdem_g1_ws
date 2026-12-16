@@ -6,7 +6,7 @@
 Domain 0 is the Orin, domain 7 the laptop. Records measured arms, commands and hand-to-body clearance for every step.
 Inside a g1 SIM shell, with a freshly started simulator (scripts/run_sim.sh) and nothing else:   python3 scripts/tools/g1_session_rehearsal.py
 About 15 minutes. RViz itself is not clicked: per-arm goals go through g1_pose (plan, look, execute, the same move_group calls as RViz)."""
-import math, os, pty, re, select, signal, subprocess, sys, threading, time
+import glob, gzip, math, os, pty, re, select, signal, subprocess, sys, threading, time
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import g1_return_geometry as G
@@ -22,7 +22,8 @@ assert os.environ.get("G1_MODE") == "sim", "simulator shell only: this test comm
 OUT = os.environ.get("G1_TEST_OUT", "/tmp")
 FAKE = f"{WS}/scripts/tools/fake_orin"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\r")
-fails, terms, procs = [], [], []
+fails, known, terms, procs = [], [], [], []
+T_START = time.time()
 
 
 def check(name, ok, detail=""):
@@ -251,17 +252,28 @@ try:
     step("engage (after restart)")
     engage("after restart")
 
-    step("shoulders out")
-    for side, joint, deg, done in (("left", "left_shoulder_roll_joint", 10, lambda: rolls()[0] >= 48), ("right", "right_shoulder_roll_joint", -10, lambda: rolls()[1] <= -27)):
-        label[0] = f"shoulder out {side}"
-        for k in range(1, 10):
-            if done():
-                break
-            rc, out = L.run(f"g1_joint --joint {joint} --deg {deg} --stay", 90, answers=[(r"Continue\? \[y/N\]", "y")])
-            time.sleep(0.5)
-            if rc != 0:
-                print(out[-400:]); break
-        check(f"{side} shoulder out in {k - 1 if done() else k} steps", done(), f"(measured roll {rolls()[0 if side == 'left' else 1]:+.1f} deg)")
+    def shoulders(comp):
+        """g1_joint steps out to 48 / -27 deg. With comp off the sag can stall the steps short of the target: a known limitation, printed as KNOWN."""
+        for i, side, deg, target, floor in ((0, "left", 10, 48, 35), (1, "right", -10, -27, 20)):
+            label[0] = f"shoulder out {side}, comp {'on' if comp else 'off'}"
+            done = lambda: rolls()[i] * deg / 10 >= abs(target)
+            steps, ok = 0, True
+            while not done() and steps < 9 and ok:
+                rc, out = L.run(f"g1_joint --joint {side}_shoulder_roll_joint --deg {deg} --stay", 90, answers=[(r"Continue\? \[y/N\]", "y")])
+                time.sleep(0.5)
+                steps, ok = steps + 1, rc == 0
+                if not ok:
+                    print(out[-400:])
+            where = f"(measured roll {rolls()[i]:+.1f} deg, target {target:+d}, {steps} steps)"
+            name = f"{side} shoulder out, comp {'on' if comp else 'off'}"
+            if not comp and not done() and ok and steps == 9 and state() == "ACTIVE" and abs(rolls()[i]) >= floor:
+                known.append(f"{name}: stalled at {rolls()[i]:+.1f} deg (g1_joint steps from the measured angle)")
+                print(f"  [KNOWN] {name}: short of the target, expected without gravity comp {where}", flush=True)
+            else:
+                check(name, ok and done() and state() == "ACTIVE", where)
+
+    step("shoulders out, comp off: as far as the sag allows")
+    shoulders(comp=False)
 
     def gravity(tag):
         label[0] = f"gravity {tag}"
@@ -278,6 +290,9 @@ try:
         check(f"g1_gscale {scale} accepted", "successful=True" in out, "")
         wait(lambda: abs(float(latest["diag"].get("gravity_comp_scale", -1)) - float(scale)) < 1e-6, 10)
         gravity(scale)
+
+    step("shoulders to 48 / -27, comp on")
+    shoulders(comp=True)
 
     def pose(args, tag, answers=1):
         label[0] = tag
@@ -333,7 +348,14 @@ try:
     label[0] = "g1_down release"
     rc, out = B.run("sudo ./docker/g1_down.sh", 150, answers=[(r"Release now\? \[y/N\]", "y")])
     check("g1_down releases and stops everything", rc == 0 and "bridge: stopped" in out and "zenoh: stopped" in out and "recorder: stopped" in out)
-    check("recorder summary printed", "messages on /lowcmd" in out)
+    # g1_down shows only the tail of the summary (short for the operator); the whole of it is in the recorder's log
+    logs = sorted(f for f in glob.glob(f"{WS}/logs/*_recorder.log") if os.path.getmtime(f) > T_START)
+    text = open(logs[-1]).read() if logs else ""
+    check("recorder summary printed", "recorder summary:" in out and "csv:" in out and "===== summary" in text and "messages on /lowcmd" in text)
+    for kind in ("lowstate", "lowcmd"):
+        path = logs[-1].replace("_recorder.log", f"_{kind}.csv.gz") if logs else ""
+        rows = sum(1 for _ in gzip.open(path)) - 1 if os.path.exists(path) else 0
+        check(f"full log: /{kind} rows recorded", "full log: " in text and rows > 500, f"({rows} rows)")
 
     step("end: mode restore, laptop exit")
     rc, out = A.run("sudo ./docker/g1_tool.sh mode restore", 60, answers=[(r"Continue\? \[y/N\]", "y")])
@@ -365,12 +387,14 @@ finally:
         track = max((float(np.max(np.abs(s[2] - s[1]))) for s in powered), default=float("nan"))
         drift = ""
         for side, other in (("left", slice(7, 14)), ("right", slice(0, 7))):
-            if re.match(rf"(ready|goal|shoulder out) {side}", lb):
+            if re.match(rf"(ready|goal|shoulder out) {side}\b", lb):
                 drift = f"{max(float(np.max(np.abs(s[1][other] - seg[0][1][other]))) for s in seg):.4f}"
         clear = [min(model.clearance(s[1], side, 0.3, s[3])[0] for s in seg[::2] + seg[-1:]) * 100 for side in ("left", "right")]
         if re.match(r"(ready|goal|both_arms)", lb):
             worst_powered = min(worst_powered, min(clear))
         print(f"      {lb:34s} {len(seg):7d} {track:6.3f} {drift:>11s} {clear[0]:8.1f} {clear[1]:8.1f}")
     check("hands >= 4 cm from the body on every ready / goal / both_arms path", worst_powered >= 4.0, f"(min {worst_powered:.1f} cm)")
-    print("RESULT:", "ALL PASS" if not fails else f"FAILED: {fails}", flush=True)
+    for k in known:
+        print(f"KNOWN LIMITATION: {k}")
+    print("RESULT:", ("ALL PASS" + (f" ({len(known)} known limitation{'s' * (len(known) > 1)}, listed above)" if known else "")) if not fails else f"FAILED: {fails}", flush=True)
     sys.exit(1 if fails else 0)
