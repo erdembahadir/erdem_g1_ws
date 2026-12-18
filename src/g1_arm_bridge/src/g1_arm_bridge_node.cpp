@@ -99,6 +99,7 @@ class G1ArmBridge : public rclcpp::Node {
     hand_state_source_ = declare_parameter<std::string>("hand_state_source", "command_echo");
     hand_kp_ = declare_parameter<double>("hand_kp", 1.5);
     hand_kd_ = declare_parameter<double>("hand_kd", 0.1);
+    hand_ramp_time_ = std::max(0.0, declare_parameter<double>("hand_ramp_time", 2.0));   // s: hand kp rises 0 -> hand_kp from the first command of each hand
     const double control_rate = declare_parameter<double>("control_rate", 500.0);
     const double hand_rate = declare_parameter<double>("hand_rate", 100.0);
     const double js_rate = declare_parameter<double>("joint_state_rate", 100.0);
@@ -317,6 +318,21 @@ class G1ArmBridge : public rclcpp::Node {
     }
     if (arm_sdk_) sdk_out_->publish(cmd, 1.0);
     else out_->publish(cmd);
+    if (hands_enabled_) {   // the Dex3 motors too: kp 0, tau 0, kd as in normal operation (the hand motors have no separate damping gain)
+      for (int side = 0; side < 2; ++side) {
+        if (!hand_pub_[side] || !hand_state_seen_[side]) continue;
+        const int base = side == 0 ? kLeftHand : kRightHand;
+        unitree_hg::msg::HandCmd m;
+        m.motor_cmd.resize(kNumHandMotors);
+        for (int k = 0; k < kNumHandMotors; ++k) {
+          auto &mc = m.motor_cmd[k];
+          mc.mode = dex3Mode(k);
+          mc.q = static_cast<float>(q_[base + k]);
+          mc.dq = 0.0f; mc.tau = 0.0f; mc.kp = 0.0f; mc.kd = static_cast<float>(hand_kd_);
+        }
+        hand_pub_[side]->publish(m);
+      }
+    }
   }
   bool stopWindowOpen() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_time_).count() < damping_time_; }
 
@@ -383,7 +399,8 @@ class G1ArmBridge : public rclcpp::Node {
       last_t = t;
     }
     for (size_t k = 0; k < idx.size(); ++k) {
-      const double d = std::fabs(jt.points.front().positions[k] - q_[idx[k]]);
+      const double qs = isHandIdx(idx[k]) ? std::clamp(q_[idx[k]], lo_[idx[k]], hi_[idx[k]]) : q_[idx[k]];   // hands: /joint_states (and so the plan) is clamped to the URDF limits
+      const double d = std::fabs(jt.points.front().positions[k] - qs);
       if (d > start_tol_) {
         RCLCPP_ERROR(get_logger(), "%s: goal rejected, first point of '%s' differs from the current state by %.3f rad (> %.2f)",
                      c.name.c_str(), jt.joint_names[k].c_str(), d, start_tol_);
@@ -451,6 +468,9 @@ class G1ArmBridge : public rclcpp::Node {
       return;
     }
     double t = (t_now - c.start).seconds();
+    // what the velocity cap measures against: the arm's commanded position; a hand joint has no cmd_ entry, its last commanded target (clamped
+    // to the URDF limits, like the samples) takes that place
+    auto ref = [this](int i) { return isHandIdx(i) ? std::clamp(target_[i], lo_[i], hi_[i]) : cmd_[i]; };
     if (managed_) {   // advance the trajectory clock only as fast as the velocity cap allows: the path is kept, only slowed
       double ds = std::min(dt, control_period_);
       const double step = std::min(max_vel_ * ds, max_step_);
@@ -460,7 +480,7 @@ class G1ArmBridge : public rclcpp::Node {
       for (int it = 0; it < kTries; ++it) {
         c.traj.sample(c.traj_t + ds, qs_, dqs_);
         double d = 0.0;
-        for (size_t k = 0; k < c.goal_idx.size(); ++k) d = std::max(d, std::fabs(std::clamp(qs_[k], lo_[c.goal_idx[k]], hi_[c.goal_idx[k]]) - cmd_[c.goal_idx[k]]));
+        for (size_t k = 0; k < c.goal_idx.size(); ++k) d = std::max(d, std::fabs(std::clamp(qs_[k], lo_[c.goal_idx[k]], hi_[c.goal_idx[k]]) - ref(c.goal_idx[k])));
         if (d <= step * 1.02) break;   // tolerance: a rounding excess must not freeze the clock (the per-joint limiter below still caps)
         ds = it == kTries - 1 ? 0.0 : (it == 0 ? ds * step / d : 0.7 * ds);   // 0: the command lags by more than a step, let it catch up
       }
@@ -470,7 +490,7 @@ class G1ArmBridge : public rclcpp::Node {
     c.traj.sample(t, qs_, dqs_);
     bool done_traj = t >= c.traj.duration();
     if (managed_ && done_traj)
-      for (size_t k = 0; k < c.goal_idx.size(); ++k) done_traj = done_traj && std::fabs(c.final_q[k] - cmd_[c.goal_idx[k]]) < 1e-3;
+      for (size_t k = 0; k < c.goal_idx.size(); ++k) done_traj = done_traj && std::fabs(c.final_q[k] - ref(c.goal_idx[k])) < 1e-3;
     for (size_t k = 0; k < c.goal_idx.size(); ++k) {
       const int i = c.goal_idx[k];
       const double tq = std::clamp(qs_[k], lo_[i], hi_[i]);
@@ -977,6 +997,8 @@ class G1ArmBridge : public rclcpp::Node {
     for (int side = 0; side < 2; ++side) {
       if (hand_state_source_ == "topic" && !hand_state_seen_[side]) continue;  // do not command a hand whose state is unknown
       const int base = side == 0 ? kLeftHand : kRightHand;
+      if (!hand_ramp_started_[side]) { hand_ramp_started_[side] = true; hand_ramp_t0_[side] = std::chrono::steady_clock::now(); }
+      const double ramp = hand_ramp_time_ > 0.0 ? std::clamp(std::chrono::duration<double>(std::chrono::steady_clock::now() - hand_ramp_t0_[side]).count() / hand_ramp_time_, 0.0, 1.0) : 1.0;
       unitree_hg::msg::HandCmd m;
       m.motor_cmd.resize(kNumHandMotors);
       for (int k = 0; k < kNumHandMotors; ++k) {
@@ -985,7 +1007,7 @@ class G1ArmBridge : public rclcpp::Node {
         mc.q = static_cast<float>(target_[base + k]);
         mc.dq = 0.0f;
         mc.tau = 0.0f;
-        mc.kp = static_cast<float>(hand_kp_);
+        mc.kp = static_cast<float>(hand_kp_ * ramp);
         mc.kd = static_cast<float>(hand_kd_);
       }
       hand_pub_[side]->publish(m);
@@ -1062,6 +1084,9 @@ class G1ArmBridge : public rclcpp::Node {
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr engage_srv_, release_srv_;
   rclcpp::TimerBase::SharedPtr diag_timer_;
   std::string hand_state_source_;
+  double hand_ramp_time_{2.0};
+  std::array<bool, 2> hand_ramp_started_{false, false};
+  std::array<std::chrono::steady_clock::time_point, 2> hand_ramp_t0_;
   double hand_kp_{1.5}, hand_kd_{0.1}, lowstate_timeout_{0.1}, start_tol_{0.1}, default_goal_tol_{0.03}, default_goal_time_tol_{1.0};
   std::array<double, kNumBody> kp_{}, kd_{};
   std::array<double, kNumJoints> lo_{}, hi_{}, q_{}, dq_{}, target_{}, target_dq_{};
