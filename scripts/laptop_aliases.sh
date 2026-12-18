@@ -34,6 +34,10 @@ g1_diag() {
   awk '/key:/{k=$3} /value:/{v=$2; gsub(/\x27/,"",v); if (k ~ /^(state|dry_run|active_controllers|heartbeat_age_s|gravity_comp_scale|remote_data|max_error_rad)$/) print "  " k ": " v}' <<< "$out"
 }
 g1_pose()  { python3 "$G1_WS/scripts/tools/g1_pose_goal.py" "$@"; }
+g1_hand() {   # g1_hand left|right open|close|grasp|pinch|point   |   g1_hand left|right --joint index_0 --deg -30   |   g1_hand left|right --set "index_0=-0.5,thumb_2=0.8" (rad)
+  [[ "${1:-}" =~ ^(left|right)$ ]] && [ $# -ge 2 ] || { echo "usage: g1_hand left|right open|close|grasp|pinch|point | --joint <j> --deg <d> | --set \"j=rad,...\"" >&2; return 2; }
+  python3 "$G1_WS/scripts/tools/g1_hand.py" "$@"
+}
 g1_hand_open()  { [[ "${1:-}" =~ ^(left|right)$ ]] || { echo "usage: g1_hand_open left|right" >&2; return 2; }; python3 "$G1_WS/scripts/tools/g1_hand.py" open "$1"; }    # shows the finger targets, asks y/N
 g1_hand_close() { [[ "${1:-}" =~ ^(left|right)$ ]] || { echo "usage: g1_hand_close left|right" >&2; return 2; }; python3 "$G1_WS/scripts/tools/g1_hand.py" close "$1"; }   # needs the bridge started with hands_enabled:=true
 g1_joint() { python3 "$G1_WS/scripts/tools/g1_single_joint_move.py" "$@"; }
@@ -47,4 +51,4 @@ g1_mode() {   # runs on the Orin over the SSH master socket (asks the sudo passw
     { echo "usage: g1_mode silence|status|check|release --robot-supported|restore" >&2; return 2; }
   ssh -t -S "$HOME/.ssh/g1-orin.sock" unitree@192.168.1.164 "cd ~/erdem_g1_ws && sudo ./docker/g1_tool.sh mode $*"
 }
-g1_help() { echo "g1_engage  g1_release  g1_diag  g1_pose --arm left|right ...  g1_joint --joint <j> --deg <d> [--stay]  g1_gscale <x>  g1_hand_open|g1_hand_close left|right  g1_mode <cmd>   (exit: also closes the launch)"; }
+g1_help() { echo "g1_engage  g1_release  g1_diag  g1_pose --arm left|right ...  g1_joint --joint <j> --deg <d> [--stay]  g1_gscale <x>  g1_hand left|right open|close|grasp|pinch|point|--joint..|--set..  (g1_hand_open|g1_hand_close left|right)  g1_mode <cmd>   (exit: also closes the launch)"; }
