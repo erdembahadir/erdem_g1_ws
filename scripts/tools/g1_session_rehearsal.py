@@ -107,9 +107,14 @@ def on_state(m):
     latest["msg"] = m
 
 
+tau_trace = None   # while a list: (time, feed-forward tau of the arm motors) of every /lowcmd message received
+
+
 def on_cmd(m):
     latest["cmd"] = np.array([m.motor_cmd[i].q for i in range(15, 29)])
     latest["kp"] = m.motor_cmd[18].kp
+    if tau_trace is not None:
+        tau_trace.append((time.time(), np.array([m.motor_cmd[i].tau for i in range(15, 29)])))
 
 
 def on_diag(m):
@@ -356,6 +361,61 @@ try:
         path = logs[-1].replace("_recorder.log", f"_{kind}.csv.gz") if logs else ""
         rows = sum(1 for _ in gzip.open(path)) - 1 if os.path.exists(path) else 0
         check(f"full log: /{kind} rows recorded", "full log: " in text and rows > 500, f"({rows} rows)")
+
+    step("gravity check fails: comp back to 0, small move at the reachable posture, L2+B")
+    since = len(A.buf)
+    A.send("sudo ./docker/g1_up.sh live")
+    A.expect(r"Type 'live' to continue:", 90, since); A.send("live")
+    check("branch: bridge up", A.expect(r"command publisher on /lowcmd created", 60, since) is not None and wait(lambda: state() == "IDLE", 20))
+    time.sleep(8)
+    engage("branch")
+    for i, side, deg, reach in ((0, "left", 10, 22), (1, "right", -10, 18)):   # about where the real arms got on 2026-12-14
+        label[0] = f"branch shoulder {side}"
+        for _ in range(6):
+            if abs(rolls()[i]) >= reach:
+                break
+            L.run(f"g1_joint --joint {side}_shoulder_roll_joint --deg {deg} --stay", 90, answers=[(r"Continue\? \[y/N\]", "y")])
+            time.sleep(0.5)
+        check(f"branch: {side} shoulder at a reachable roll, comp off", abs(rolls()[i]) >= reach and state() == "ACTIVE", f"({rolls()[i]:+.1f} deg)")
+    for scale in ("0.5", "1.0"):
+        label[0] = f"branch gravity {scale}"
+        rc, out = L.run(f"g1_gscale {scale}", 30)
+        check(f"branch: g1_gscale {scale} accepted", rc == 0)
+        wait(lambda: abs(float(latest["diag"].get("gravity_comp_scale", -1)) - float(scale)) < 1e-6, 10)
+        time.sleep(3)
+    print("      scripted: the gravity check at 1.0 is taken as failed -> F1")
+    label[0] = "branch F1"
+    tau_trace = []
+    time.sleep(1.0)
+    rc, out = L.run("g1_gscale 0.0", 30)
+    check("branch F1: g1_gscale 0.0 accepted", rc == 0)
+    check("branch F1: scale reaches 0", wait(lambda: abs(float(latest["diag"].get("gravity_comp_scale", -1))) < 1e-6, 10))
+    time.sleep(1.5)
+    trace, tau_trace = tau_trace, None
+    size = np.array([np.abs(t).max() for _, t in trace])
+    peak = float(size[:100].max())
+    jump = max(float(np.abs(b[1] - a[1]).max()) for a, b in zip(trace, trace[1:]))
+    ramp = [t for (t, _), v in zip(trace, size) if 0.05 * peak < v < 0.95 * peak]
+    lasted = ramp[-1] - ramp[0] if ramp else 0.0
+    check("branch F1: there was feed-forward torque to remove", peak > 0.5, f"(peak {peak:.2f} Nm)")
+    check("branch F1: no torque step", jump < 0.1 * peak and 1.0 < lasted < 4.0, f"(largest change between messages {jump:.3f} Nm, 95 % -> 5 % in {lasted:.1f} s)")
+    check("branch F1: feed-forward torque is 0 afterwards", size[-1] < 1e-6)
+    time.sleep(3)
+    check("branch F1: still ACTIVE", state() == "ACTIVE")
+    label[0] = "branch F3"
+    rc, out = L.run("g1_pose --arm left --dxyz 0 3 0", 240, answers=[(r"Send this plan to the robot\? \[y/N\]", "y")])
+    print("      " + "\n      ".join(x.strip() for x in out.splitlines() if re.search(r"max joint disp|clearance to body|REJECTED|error to goal", x)))
+    check("branch F3: small g1_pose move executed within the normal limits", rc == 0 and "error to goal" in out and "limit overridden" not in out)
+    seg = [s for s in samples if s[0].startswith("branch")]
+    far = (math.degrees(max(s[1][1] for s in seg)), math.degrees(min(s[1][8] for s in seg)))
+    check("branch: the shoulders never went to 48 / -27", far[0] < 48 and far[1] > -48 and "--ready" not in L.buf[-len(out):], f"(furthest rolls {far[0]:+.1f} / {far[1]:+.1f} deg)")
+    label[0] = "branch F4"
+    press["until"] = time.time() + 0.5
+    check("branch F4: L2+B ends it, STOPPED", wait(lambda: state() == "STOPPED", 3))
+    time.sleep(1.5)
+    check("branch F4: damping, kp 0", latest["kp"] == 0.0)
+    rc, out = B.run("sudo ./docker/g1_down.sh", 120)
+    check("branch F4: g1_down stops everything without a release", rc == 0 and "bridge: stopped" in out and "zenoh: stopped" in out and "Release now" not in out)
 
     step("end: mode restore, laptop exit")
     rc, out = A.run("sudo ./docker/g1_tool.sh mode restore", 60, answers=[(r"Continue\? \[y/N\]", "y")])
