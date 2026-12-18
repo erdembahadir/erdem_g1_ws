@@ -38,6 +38,7 @@ MAX_JOINT = 0.5                        # rad, any joint, anywhere along the plan
 MIN_CLEARANCE = 0.05                   # m, hand (palm + fingers) to torso / pelvis / waist / head / legs
 SCALING = 0.1                          # MoveIt velocity and acceleration scaling
 READY = {"left": [0.0, 0.45, 0.0, 0.3, 0.0, 0.0, 0.0], "right": [0.0, -0.45, 0.0, 0.3, 0.0, 0.0, 0.0]}   # ARM order, rad
+CORRECT_ABOVE, MAX_CORRECTIONS, MAX_CORRECTION_ERR = 0.005, 3, 0.03   # --xyz closed loop: re-aim when the miss is > 5 mm, at most 3 times, only for misses <= 3 cm
 TARGET_DONE = (0.01, math.radians(3.0))   # --xyz: a last step that ends this close to the target is reported as reached
 READY_DONE = 0.15                      # rad: without gravity compensation the arm settles about 0.1 rad short of the command
 ARM = ["shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw"]
@@ -383,45 +384,68 @@ class Tool:
         a = self.a
         if a.ready:
             return self.run_ready()
-        start_joints = dict(self.joints)
-        start_arm = {n: start_joints[n] for n in self.names}
-        current = self.geo.pose(start_joints, self.link, a.frame)
-        goal = self.goal_pose(current)
-        target, solution = None, None
-        if a.xyz is not None and not a.unsafe_limits:
-            target = goal
-            print(f"frame: {a.frame}   link: {self.link}\n  target palm:  {fmt_pose(target)}")
-            clear = self.geo.reach(start_joints, self.side, target, a.frame)
-            if clear is None:
-                raise Rejected("target is unreachable: no arm configuration inside the joint limits puts the palm there with this orientation")
-            if clear < MIN_CLEARANCE:
-                raise Rejected(f"target is too close to the body: the best arm configuration found leaves {max(clear, 0.0) * 100:.1f} cm hand clearance, limit {MIN_CLEARANCE * 100:.0f} cm")
-            goal, solution, fraction = self.step_toward(current, target, start_joints)
-            if fraction < 1.0:
-                print(f"  further than one call allows: this step goes {fraction * 100:.0f} % of the way")
-        dist, angle = float(np.linalg.norm(goal.translation - current.translation)), rotation_angle(current.rotation, goal.rotation)
-        print(f"frame: {a.frame}   link: {self.link}\n  current palm: {fmt_pose(current)}\n  goal palm:    {fmt_pose(goal)}"
-              f"\n  move: {dist * 100:.1f} cm, {math.degrees(angle):.1f} deg   bridge state: {self.diag.get('state')}, dry_run {self.diag.get('dry_run')}")
-        self.limit(dist > MAX_TRANSLATION + 1e-6, f"move of {dist * 100:.1f} cm, limit {MAX_TRANSLATION * 100:.0f} cm")
-        self.limit(angle > MAX_ROTATION + 1e-6, f"rotation of {math.degrees(angle):.1f} deg, limit {math.degrees(MAX_ROTATION):.0f} deg")
-        trajectory = self.plan(solution if solution is not None else self.solve_ik(goal, start_joints))
-        self.check_and_show(trajectory, "to goal")
-        if a.plan_only:
-            return
-        if not self.confirm("Send this plan to the robot?"):
-            raise Rejected("not confirmed, nothing sent")
-        self.execute(trajectory)
-        got = self.geo.pose(self.joints, self.link, a.frame)
-        step = got.translation - current.translation
-        print(f"REACHED: {fmt_pose(got)}\n  error to goal: {np.linalg.norm(got.translation - goal.translation) * 1000:.1f} mm, "
-              f"{math.degrees(rotation_angle(got.rotation, goal.rotation)):.1f} deg; palm moved ({step[0] * 100:+.1f}, {step[1] * 100:+.1f}, {step[2] * 100:+.1f}) cm")
-        if target is not None:
+        start_arm = {n: self.joints[n] for n in self.names}
+        closed_loop = a.xyz is not None and not a.unsafe_limits and not a.plan_only
+        target = None
+        want = None   # what this pass steps toward: the target, then (correction passes) the target shifted by the last miss
+        for attempt in range(1 + (MAX_CORRECTIONS if closed_loop else 0)):
+            start_joints = dict(self.joints)
+            current = self.geo.pose(start_joints, self.link, a.frame)
+            goal = self.goal_pose(current) if attempt == 0 else None
+            solution, fraction = None, 1.0
+            if a.xyz is not None and not a.unsafe_limits:
+                if attempt == 0:
+                    target = want = goal
+                    print(f"frame: {a.frame}   link: {self.link}\n  target palm:  {fmt_pose(target)}")
+                clear = self.geo.reach(start_joints, self.side, want, a.frame)
+                if clear is None:
+                    raise Rejected("target is unreachable: no arm configuration inside the joint limits puts the palm there with this orientation")
+                if clear < MIN_CLEARANCE:
+                    raise Rejected(f"target is too close to the body: the best arm configuration found leaves {max(clear, 0.0) * 100:.1f} cm hand clearance, limit {MIN_CLEARANCE * 100:.0f} cm")
+                goal, solution, fraction = self.step_toward(current, want, start_joints)
+                if fraction < 1.0:
+                    print(f"  further than one call allows: this step goes {fraction * 100:.0f} % of the way")
+            dist, angle = float(np.linalg.norm(goal.translation - current.translation)), rotation_angle(current.rotation, goal.rotation)
+            print(f"frame: {a.frame}   link: {self.link}\n  current palm: {fmt_pose(current)}\n  goal palm:    {fmt_pose(goal)}"
+                  f"\n  move: {dist * 100:.1f} cm, {math.degrees(angle):.1f} deg   bridge state: {self.diag.get('state')}, dry_run {self.diag.get('dry_run')}")
+            self.limit(dist > MAX_TRANSLATION + 1e-6, f"move of {dist * 100:.1f} cm, limit {MAX_TRANSLATION * 100:.0f} cm")
+            self.limit(angle > MAX_ROTATION + 1e-6, f"rotation of {math.degrees(angle):.1f} deg, limit {math.degrees(MAX_ROTATION):.0f} deg")
+            trajectory = self.plan(solution if solution is not None else self.solve_ik(goal, start_joints))
+            self.check_and_show(trajectory, "to goal" if attempt == 0 else f"correction {attempt}/{MAX_CORRECTIONS}")
+            if a.plan_only:
+                return
+            if not self.confirm("Send this plan to the robot?" if attempt == 0 else f"Send correction {attempt}/{MAX_CORRECTIONS}?"):
+                if attempt:
+                    print("correction not confirmed: the arm stays where it is")
+                    break
+                raise Rejected("not confirmed, nothing sent")
+            self.execute(trajectory)
+            got = self.geo.pose(self.joints, self.link, a.frame)
+            step = got.translation - current.translation
+            print(f"REACHED: {fmt_pose(got)}\n  error to goal: {np.linalg.norm(got.translation - goal.translation) * 1000:.1f} mm, "
+                  f"{math.degrees(rotation_angle(got.rotation, goal.rotation)):.1f} deg; palm moved ({step[0] * 100:+.1f}, {step[1] * 100:+.1f}, {step[2] * 100:+.1f}) cm")
+            if target is None:
+                break
             d, r = float(np.linalg.norm(got.translation - target.translation)), rotation_angle(got.rotation, target.rotation)
-            if fraction == 1.0 and d <= TARGET_DONE[0] and (a.rpy is None or r <= TARGET_DONE[1]):
-                print("TARGET REACHED")
-            else:
+            if fraction == 1.0 and d <= (CORRECT_ABOVE if closed_loop else TARGET_DONE[0]) and (a.rpy is None or r <= TARGET_DONE[1]):
+                print("TARGET REACHED" + (f" after {attempt} correction(s)" if attempt else ""))
+                break
+            if fraction < 1.0 or not closed_loop:
                 again = "" if a.rpy is not None else f"   (orientation is kept as it is at each call; to pin it add --rpy {' '.join(f'{v:.1f}' for v in np.degrees(pin.rpy.matrixToRpy(target.rotation)))})"
                 print(f"STEP DONE: {d * 100:.1f} cm from the target: run the same command again{again if fraction < 1.0 and r > math.radians(1.0) else ''}")
+                break
+            if d <= CORRECT_ABOVE:
+                print(f"TARGET REACHED within {CORRECT_ABOVE * 1000:.0f} mm ({d * 1000:.1f} mm): no correction needed")
+                break
+            if attempt and d >= last_d:
+                print(f"correction did not improve the error ({last_d * 1000:.1f} -> {d * 1000:.1f} mm): stopping; the arm stays where it is")
+                break
+            if attempt == MAX_CORRECTIONS or d > MAX_CORRECTION_ERR:
+                print(f"STEP DONE: {d * 1000:.1f} mm from the target after {attempt} correction(s)" + ("" if d <= MAX_CORRECTION_ERR else " (too far for an automatic correction)"))
+                break
+            last_d = d
+            want = pin.SE3(target.rotation, target.translation + (target.translation - got.translation))   # re-aim at goal + (goal - reached)
+            print(f"  error {d * 1000:.1f} mm > {CORRECT_ABOVE * 1000:.0f} mm: re-aiming at goal + (goal - reached), correction {attempt + 1}/{MAX_CORRECTIONS}")
         if a.repeat_back:
             self.spin(1.0)
             back = self.plan(start_arm)
