@@ -22,8 +22,9 @@ Visualization Manager:
       Planning Scene Topic: monitored_planning_scene
       Planning Request:
         Planning Group: left_arm
-      Velocity_Scaling_Factor: 0.1
-      Acceleration_Scaling_Factor: 0.1
+      Velocity_Scaling_Factor: 0.5
+      Acceleration_Scaling_Factor: 0.2
+      Interactive Marker Size: 0.25
       Robot Description: robot_description
       Scene Geometry:
         Scene Alpha: 1
