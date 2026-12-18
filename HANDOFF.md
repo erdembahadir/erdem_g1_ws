@@ -13,6 +13,27 @@ Live read-only view of the real G1 on the laptop works: Orin observer bridge -> 
 ## State left behind
 - Orin `~/erdem_g1_ws`: deployed from 52ebd55 (later commits are docs only, see `.deployed_commit`). Image `erdem_g1:jazzy` includes the zenoh bridge; workspace built. Build containers there cannot reach github.com:443, hence `docker/vendor/` (do not change the Orin's Docker networking).
 
+## 2026-12-18 afternoon real-robot session (facts)
+- **Hands enabled** on the real robot: bridge started with `-p hands_enabled:=true` (`g1_up.sh` via `G1_BRIDGE_ARGS`). Code: `de9833f` + `439b5c9` on session/20261216 (cherry-picked here as `3888d59` + `4e383aa`): hand kp ramp-in 2 s, hand damping on L2+B, hand velocity-cap reference, start tolerance on clamped hand joints, `g1_hand.py` (open/close/grasp/pinch/point, `--joint`, `--set`), aliases, hand groups in `real.launch.py` (<= 0.25 rad/s). The Orin has `de9833f` deployed (`439b5c9` only touches laptop files).
+- **Left hand:** open/close worked. Then left `middle_0` (motor 3) went to `mode 0`, `motorstate 512` (0x200) after a grasp pressed against the body (it was also exposed to the 17:11 test goals). It stays at q -0.898; later left-hand goals end `goal tolerance violated` (0.898 rad, error -5). The other six left motors: mode 1, motorstate 0. At a later read right `middle_0` also showed mode 0 / motorstate 512 (q -0.02).
+- **Right hand grasp:** the fingers overlap because `thumb_0` stays about 0; right `middle_0` stopped 0.54 rad short.
+- **`g1_pose --xyz` closed loop on the real robot:** 11 mm -> about 4 mm to the original target with 1 correction. The printed `error to goal` is measured against the re-aimed goal, not the original target (to fix).
+- **17:11 incident:** `g1_hand_test.py` (fake robot, node `/g1_arm_bridge`, `~/engage`, hand-controller goals, heartbeat) ran on domain 0 while `g1_laptop_up.sh` was connected. Through the zenoh allow-list the real bridge received the engage call (refused, already ACTIVE) and 13 hand goals between 17:11:39 and 17:11:59: 4 executed and succeeded (real Dex3 hands moved: left at 17:11:39, 45, 49, right at 17:11:50), 9 rejected by the 0.05 rad start tolerance. No arm goals. The fake `/lowstate`, `/dex3/*/state` and its L2+B were not routed (not in the allow-list, either direction). The E-STOP at 17:12:19 was not from the fake.
+- **17:49 left arm torque loss:** state stayed ACTIVE, weight 1.0, `left_shoulder_pitch` command -1.511 at kp 40 (arm raised since 17:48:30). At about 17:49:13.5 the measured angle fell from -1.455 to -0.38 in about 0.5 s while tau_est went from -10.7 Nm to about 0; other left joints moved too, the right arm did not. TRACKING_ABORT 17:49:13.96 (0.719 rad). Afterwards all arm motors read mode 0; `left_shoulder_pitch` 71 C (next hottest left joint 61 C, right shoulder pitch 58 C) after about 40 s at about 10.7 Nm. Likely thermal/overcurrent protection, **unconfirmed**. No engage/release/heartbeat/parameter event, no zenoh event in 17:45-17:50.
+- **15:44 recorder gap:** `20261218_151923_record.csv` has a 0.43 s gap at 15:44:05.9, which the recorder reports as engagement 1 (weight first 1.0). The full-rate lowcmd log has no gap over 0.05 s and the bridge state did not change: recorder stall, bridge fine.
+- Ended with L2+B; robot powered off afterwards.
+- **Logs:** laptop `~/erdem_g1_ws/logs/real/20261218/` (gitignored) with sha256 lists (`orin_sha256_closed.txt` for sessions 151923 and 170544; `orin_sha256_live_snapshot.txt` for session 172420, whose files were copied as byte-count snapshots while the recorder was still writing: the `.csv.gz` ends without a gzip trailer). The ssh master was closed afterwards.
+
+### Next tasks (robot-less, in this order)
+1. **Thermal:** add per-motor temperature, mode and motorstate to the recorder and `g1_diag`; bridge warns at 60 C and refuses new goals / ramps the arms down at a threshold researched from Unitree docs (find the G1 motor protection thresholds). Operator rule: lower the arms between tests.
+2. **Test isolation, permanent:** every test script and `g1_shell.sh sim` force a non-zero `ROS_DOMAIN_ID` and refuse to run if a zenoh bridge or `real.launch.py` is up on domain 0.
+3. **Dex3:** software reset for a faulted motor vs power cycle; bridge flags mode 0 / motorstate != 0 and stops that hand; `g1_hand` stops a goal when a finger stalls; grip torque limit.
+4. **Grasp redesign:** `thumb_0` rotation and non-colliding finger angles from Unitree's Dex3 examples, sim-tested.
+5. `--xyz` error print against the original target.
+6. Gravity comp calibration from tau_est vs tau_g.
+7. Rotate the zenoh password (it was printed in a session transcript on 2026-12-18).
+8. Contact mode design.
+
 ## 2026-12-14 real-robot session
 Robot suspended, gravity comp scale 0.0, hands disabled. Orin deployed with `2c7ec00`; laptop side from the worktree `~/erdem_g1_ws_session` (same commit). Logs: `logs/real/20261214/` on the laptop (not in git).
 
